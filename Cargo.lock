@@ -2693,7 +2693,7 @@ dependencies = [
 
 [[package]]
 name = "meissa"
-version = "4.2.0-b"
+version = "1.0.0-pre"
 dependencies = [
  "ab_glyph",
  "acrux-ai",

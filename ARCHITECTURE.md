@@ -41,8 +41,22 @@ acrux-ai = { path = "../acrux" }
 ```
 
 `MEISSA_IMAGES=sixel|kitty|iterm2|halfblocks` overrides the image protocol detection.
-There is no release workflow or packaging yet (not released). Acrux shipped Meissa in its own
-packages up to v4.2.0-b; `packaging/` and `release.yml` in Acrux's history show how.
+
+## Releases
+
+A `vX.Y.Z` tag must match the version in `Cargo.toml`. `.github/workflows/release.yml` builds on
+x86-64 and ARM64, installs and checks every package, then publishes the GitHub release with
+`SHA256SUMS.txt` (a `-pre` version as a prerelease). Run it by hand (`workflow_dispatch`) to test
+without publishing. The scripts come from Acrux's `packaging/`; Meissa's installer IDs are its own.
+
+* `packaging/linux/build.sh deb|rpm-fedora|rpm-opensuse VERSION BIN_DIR OUT` and `appimage.sh`.
+  Package versions use `1.0.0~pre`, so the release sorts after it.
+* `packaging/macos/build.sh VERSION BIN_DIR OUT`: an unsigned `.pkg` whose app opens Terminal.
+* `packaging/windows/setup.iss`: a per-user Inno Setup installer with a user PATH entry. A running
+  Meissa is renamed out of the way, not closed.
+* `packaging/licenses/generate.sh` rewrites `THIRD_PARTY_NOTICES.txt`: run it after changing
+  dependencies or moving the Acrux pin.
+* Up to v4.2.0-b Acrux's packages contained Meissa, so package managers see 1.0.0 as older.
 
 ## Directory map
 
@@ -73,6 +87,7 @@ src/clipboard.rs   system clipboard through OS tools
 src/mode.rs        Acrux's modes (composer, conversation, sidebar, inspector, settings)
 src/shortcuts.rs   key bindings on Acrux's keymap types
 examples/icon/     the icon generator (headless.rs renders, mark.rs draws the star)
+packaging/         installers and packages (see Releases); licenses/ makes the notices
 plan/              open work
 src/workspace.rs   Workspace picker path input, disk folder suggestions, and Tab completion
 src/ui/            Deck's renderers: mod (shell, breakpoints, COLUMN, BUSY), sidebar, stream,

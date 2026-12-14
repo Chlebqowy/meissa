@@ -1,6 +1,7 @@
 # AGENTS.md
 
-Meissa is the terminal (ratatui) sibling of Acrux AI. This repo is **private**.
+Meissa is the terminal (ratatui) sibling of Acrux AI. This repo is **public**: no secrets or
+personal data.
 
 * Read `ARCHITECTURE.md` first and keep it accurate.
 * The engine lives only in the Acrux repo, pinned by commit in `Cargo.toml`. Don't copy, vendor or
@@ -9,4 +10,4 @@ Meissa is the terminal (ratatui) sibling of Acrux AI. This repo is **private**.
 * Keep `cargo build && cargo test && cargo clippy --all-targets` clean.
 * Don't release or run `site/publish.sh` without being asked.
 * Commit and push once per feature, with yourself as co-author (`(AI)` in the message if you can't).
-* Keep the `-b` version suffix until the owner says otherwise.
+* Versions restarted at `1.0.0-pre`. Keep the `-pre` suffix until the owner says otherwise.
