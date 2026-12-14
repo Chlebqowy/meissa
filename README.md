@@ -25,6 +25,9 @@ Ctrl+S sessions, Ctrl+D workspace, Ctrl+B / Ctrl+I sidebar and inspector, Tab mo
 Ctrl+, settings, Ctrl+U agent setup, Ctrl+T theme, Ctrl+Y phone link, Esc / Alt+X stop,
 Ctrl+Q quit.
 
+`/session 2` goes to the second open session (Inspector > Active sessions), `/session <title or id>`
+to any open or saved one, and `/session` lists them.
+
 Settings are shared with Acrux AI (`~/.config/acrux-ai`). The icon is drawn with sixel, kitty or
 iTerm2 graphics where the terminal has them (`MEISSA_IMAGES=halfblocks` to turn them off).
 

@@ -951,7 +951,7 @@ pub fn register_ai_runtime(config_path: &Path) {
 pub fn runtime_note_template(config_path: &Path) -> String {
     let cfg_path = config_path.display();
     format!(
-        "[Meissa runtime] You are running inside Meissa (Acrux's lightweight single-screen terminal TUI: Sidebar, Conversation, Composer, Inspector — no tab strip or desktop editor/files/terminal/usage/app tabs). Meissa intercepts these client commands: /cd <path>, /workspace, /new, /continue, /resume, /clear, /halt, /theme, /backend, /model, /mode, /effort, /composer-mode, /conversation-mode, /sidebar-mode, /inspector-mode, /settings [tab], /config, /config-help, /reload-config, /keys, /setup, /cloud, /sync, /remote, /reconnect, /pause, /rollover. Meissa's human-editable config file is {cfg_path} (only Meissa-applicable preferences live there; reload live with /reload-config or r in Settings > Config; list all values with /config-help or `meissa --dump-config`). For full Meissa capabilities, modes, and every available meissa.toml config key and value, read {{capabilities_path}}."
+        "[Meissa runtime] You are running inside Meissa (Acrux's lightweight single-screen terminal TUI: Sidebar, Conversation, Composer, Inspector — no tab strip or desktop editor/files/terminal/usage/app tabs). Meissa intercepts these client commands: /cd <path>, /workspace, /new, /continue, /resume, /session [number|title|id], /clear, /halt, /theme, /backend, /model, /mode, /effort, /composer-mode, /conversation-mode, /sidebar-mode, /inspector-mode, /settings [tab], /config, /config-help, /reload-config, /keys, /setup, /cloud, /sync, /remote, /reconnect, /pause, /rollover. Meissa's human-editable config file is {cfg_path} (only Meissa-applicable preferences live there; reload live with /reload-config or r in Settings > Config; list all values with /config-help or `meissa --dump-config`). For full Meissa capabilities, modes, and every available meissa.toml config key and value, read {{capabilities_path}}."
     )
 }
 
@@ -981,7 +981,7 @@ pub fn capabilities_markdown(config_path: &Path) -> String {
 
     let _ = writeln!(out, "## Client Slash Commands\n");
     let _ = writeln!(out, "Meissa intercepts these commands before they reach the agent:\n");
-    let _ = writeln!(out, "- **Workspace & sessions**: `/cd <path>`, `/workspace`, `/new`, `/continue`, `/resume [id]`, `/clear`, `/halt`, `/pause`, `/rollover`");
+    let _ = writeln!(out, "- **Workspace & sessions**: `/cd <path>`, `/workspace`, `/new`, `/continue`, `/resume [id]`, `/session [number|title|id]` (go to an open or saved session; number = row in Inspector → Active sessions), `/clear`, `/halt`, `/pause`, `/rollover`");
     let _ = writeln!(out, "- **Agent & model**: `/backend`, `/model`, `/mode`, `/effort`, `/setup`");
     let _ = writeln!(out, "- **Modes**: `/composer-mode`, `/conversation-mode`, `/sidebar-mode`, `/inspector-mode`");
     let _ = writeln!(out, "- **Config & UI**: `/settings [tab]`, `/config`, `/config-help`, `/reload-config`, `/theme`, `/keys`");

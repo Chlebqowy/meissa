@@ -483,7 +483,7 @@ pub fn render_keybinds_modal(
                 ("Check for agents again", "Shift+F5"),
                 ("Model / Mode / Reasoning effort", "Ctrl+M · Ctrl+O · Ctrl+E"),
                 ("New session (/new) · Resume (/resume)", "Ctrl+N · Ctrl+S"),
-                ("Previous / next active session", "Alt+[ · Alt+]"),
+                ("Go to session (/session) · Prev / next", "/session 2 · Alt+[ · Alt+]"),
                 ("Agent Setup & Auth (/setup)", "Ctrl+U"),
                 ("Pause or resume work (/pause)", "Alt+Z"),
                 ("Rollover macro (/rollover)", "Ctrl+H"),

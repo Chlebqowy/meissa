@@ -23,6 +23,8 @@ pub enum Effect {
     OpenSession(SessionSummary),
     /// Resume a session by explicit ID (`/resume <id>`), parking active work if needed.
     ResumeId(String),
+    /// Go to an open or saved session by position, title or ID (`/session <query>`).
+    GoToSession(String),
     /// Continue the latest session (`/continue`), parking active work if needed.
     ContinueSession,
     /// Switch to an already-open active or parked session by its stable slot ID.
@@ -668,6 +670,12 @@ impl Keys<'_> {
             (Some("/continue"), None) => self.out.push(Effect::ContinueSession),
             (Some("/resume"), None) => self.open_picker(PickerKind::Session),
             (Some("/resume"), Some(id)) => self.out.push(Effect::ResumeId(id.to_string())),
+            (Some("/session" | "/sessions"), None) => self.open_picker(PickerKind::Session),
+            (Some(cmd @ ("/session" | "/sessions")), Some(_)) => {
+                // Titles have spaces: take the rest of the line.
+                let query = line.trim_start()[cmd.len()..].trim().to_string();
+                self.out.push(Effect::GoToSession(query));
+            }
             (Some("/config-help" | "/config-values" | "/meissa-config"), _) => {
                 self.close_modals();
                 self.s.show_settings = true;
@@ -1358,6 +1366,27 @@ mod tests {
             assert!(matches!(
                 k.out.as_slice(),
                 [Effect::NewSession, Effect::CycleSession(1), Effect::CycleSession(-1)]
+            ));
+        }
+
+        // `/session` opens the picker; with an argument it goes to that session.
+        {
+            let mut k = Keys {
+                s: &mut s,
+                codex_models: &[],
+                links: &mut links,
+                settings: &mut settings,
+                active_sessions: &active_sessions,
+                inspector_nav: &mut nav,
+                out: Vec::new(),
+            };
+            k.submit("/session".into());
+            k.submit("/session 2".into());
+            k.submit("/session  Session 4 ".into());
+            assert!(matches!(
+                k.out.as_slice(),
+                [Effect::Cmd(Cmd::OpenSessionPicker), Effect::GoToSession(n), Effect::GoToSession(title)]
+                    if n == "2" && title == "Session 4"
             ));
         }
 

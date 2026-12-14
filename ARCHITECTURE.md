@@ -102,6 +102,9 @@ one mutable `AppState`, so `App` keeps:
 * keys edit `view`; `commit()` copies global and per-session UI fields back and sends a changed
   config as `Cmd::Config` to every live session (and the usage budgets to `Globals::caps`).
 
+`/session <n | title | id>` goes through `sessions::find_session` (open sessions before saved ones,
+several saved matches open the filtered picker), then `select_session` / `open_session`.
+
 Engine-raised overlays (`/settings`, `/model`, `/quit`, `/theme`, ...) are adopted on their
 rising edge in `adopt()`, then cleared in the engine (`DismissOverlays`, `ClosePicker`).
 

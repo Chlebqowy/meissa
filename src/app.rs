@@ -19,7 +19,7 @@ use acrux::orbit::core::{self, Cmd, Globals, TabHandle, TabSpec, caps_of};
 use acrux::orbit::state::{AppState, FocusPane, PickerKind, PickerOption, SidebarSection};
 
 use crate::links::Links;
-use crate::sessions::{ActiveSession, InspectorNav, SessionLocal, SessionSlot};
+use crate::sessions::{ActiveSession, InspectorNav, SessionLocal, SessionSlot, SessionTarget, find_session};
 use crate::settings::SettingsSheet;
 
 /// Copies Meissa's global (session-independent) UI fields between `AppState` values.
@@ -331,6 +331,27 @@ impl App {
         false
     }
 
+    /// Handle `/session <n | title | id>`: switch to an open session or open a saved one.
+    pub fn go_to_session(&mut self, query: &str) {
+        match find_session(query, &self.active_sessions, &self.view.sessions) {
+            SessionTarget::Live(id) if id == self.active.id => self.set_toast("Already in this session"),
+            SessionTarget::Live(id) => {
+                self.select_session(id);
+            }
+            SessionTarget::Saved(session) => self.open_session(&session),
+            SessionTarget::ManyLive(positions) => {
+                let list: Vec<String> = positions.iter().map(|n| format!("/session {n}")).collect();
+                self.set_toast(format!("Several open sessions match: {}", list.join(", ")));
+            }
+            SessionTarget::ManySaved => {
+                self.local.active_picker = Some(PickerKind::Session);
+                self.local.picker_query = query.to_string();
+                self.local.picker_idx = 0;
+            }
+            SessionTarget::NotFound => self.set_toast(format!("No session matches \"{query}\"")),
+        }
+    }
+
     /// Cycle through live sessions (`+1` next, `-1` previous) in stable order.
     pub fn cycle_session(&mut self, step: isize) {
         let len = self.active_sessions.len();
@@ -576,6 +597,7 @@ impl App {
             ("conversation-mode", "Switch to Conversation mode (Ctrl+Shift+M)"),
             ("sidebar-mode", "Switch to Sidebar mode (Ctrl+B)"),
             ("inspector-mode", "Switch to Inspector mode (Ctrl+I)"),
+            ("session", "Go to session by number, title or ID"),
             ("config-help", "Show meissa.toml path and all available config values"),
             ("reload-config", "Reload meissa.toml from disk"),
         ] {

@@ -122,6 +122,80 @@ pub fn snapshot_from_single(state: &AppState) -> Vec<ActiveSession> {
     vec![ActiveSession::from_state(1, state, true, false)]
 }
 
+/// Where `/session <query>` leads.
+#[derive(Debug, Clone)]
+pub enum SessionTarget {
+    /// An open session, by its stable slot ID.
+    Live(u64),
+    /// A saved session that isn't open.
+    Saved(SessionSummary),
+    /// Several open sessions match equally well: their 1-based Inspector positions.
+    ManyLive(Vec<usize>),
+    /// Several saved sessions match equally well.
+    ManySaved,
+    NotFound,
+}
+
+/// How well a session fits a lowercase `query` (lower is better): exact title or ID, then their
+/// prefix (IDs from 4 characters, so short words don't hit random IDs), then part of the title.
+fn match_rank(query: &str, title: &str, id: Option<&str>) -> Option<u8> {
+    let title = title.trim().to_lowercase();
+    let id = id.unwrap_or_default().to_lowercase();
+    if title == query || id == query {
+        Some(0)
+    } else if title.starts_with(query) || (query.chars().count() >= 4 && id.starts_with(query)) {
+        Some(1)
+    } else {
+        title.contains(query).then_some(2)
+    }
+}
+
+/// Resolve `/session <query>`: a position in Inspector's Active sessions (1-2 digits), or a title
+/// or ID. Among equally good matches, other open sessions win over saved ones, and the session
+/// already shown comes last.
+pub fn find_session(query: &str, live: &[ActiveSession], saved: &[SessionSummary]) -> SessionTarget {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return SessionTarget::NotFound;
+    }
+    if query.len() <= 2
+        && let Ok(n) = query.parse::<usize>()
+    {
+        return n
+            .checked_sub(1)
+            .and_then(|i| live.get(i))
+            .map_or(SessionTarget::NotFound, |s| SessionTarget::Live(s.id));
+    }
+    let live_ranks: Vec<_> = live
+        .iter()
+        .map(|s| match_rank(&query, &s.title, s.session_id.as_deref()))
+        .collect();
+    let saved_hits: Vec<_> = saved
+        .iter()
+        .filter(|row| !live.iter().any(|s| s.matches_summary(row)))
+        .filter_map(|row| match_rank(&query, &row.title, Some(&row.id)).map(|rank| (rank, row)))
+        .collect();
+    let best = live_ranks.iter().flatten().copied().chain(saved_hits.iter().map(|(rank, _)| *rank)).min();
+    let Some(best) = best else { return SessionTarget::NotFound };
+
+    let others: Vec<usize> = (0..live.len()).filter(|&i| live_ranks[i] == Some(best) && !live[i].active).collect();
+    match others.as_slice() {
+        [] => {}
+        [i] => return SessionTarget::Live(live[*i].id),
+        many => return SessionTarget::ManyLive(many.iter().map(|i| i + 1).collect()),
+    }
+    let mut rows = saved_hits.iter().filter(|(rank, _)| *rank == best).map(|(_, row)| *row);
+    match (rows.next(), rows.next()) {
+        (Some(row), None) => SessionTarget::Saved(row.clone()),
+        (Some(_), Some(_)) => SessionTarget::ManySaved,
+        _ => live
+            .iter()
+            .zip(&live_ranks)
+            .find(|(_, rank)| **rank == Some(best))
+            .map_or(SessionTarget::NotFound, |(s, _)| SessionTarget::Live(s.id)),
+    }
+}
+
 /// Which interactive section of the Inspector currently has keyboard focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum InspectorSection {
@@ -302,5 +376,58 @@ impl SessionSlot {
     pub fn snapshot(&self, active: bool) -> ActiveSession {
         let s = self.handle.state();
         ActiveSession::from_state(self.id, &s, active, self.unread)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn live(id: u64, title: &str, active: bool) -> ActiveSession {
+        ActiveSession {
+            id,
+            session_id: Some(format!("live-{id}")),
+            title: title.into(),
+            backend: BackendKind::Claude,
+            active,
+            status: SessionStatus::Idle,
+        }
+    }
+
+    fn saved(id: &str, title: &str) -> SessionSummary {
+        SessionSummary {
+            backend: BackendKind::Claude,
+            id: id.into(),
+            title: title.into(),
+            cwd: String::new(),
+            updated_at: String::new(),
+            updated_ms: 0,
+        }
+    }
+
+    #[test]
+    fn find_session_by_position_title_and_id() {
+        let open = [live(3, "Auth fix", true), live(7, "Sky shader", false), live(9, "Sky stars", false)];
+        let rows = [
+            saved("live-7", "Sky shader"),
+            saved("abcd-1", "Auth tests"),
+            saved("abce-2", "Release notes"),
+            saved("ffff-3", "Release build"),
+        ];
+        let find = |q: &str| find_session(q, &open, &rows);
+
+        // Positions are Inspector rows, not slot IDs, and never fall through to titles.
+        assert!(matches!(find("2"), SessionTarget::Live(7)));
+        assert!(matches!(find("0"), SessionTarget::NotFound));
+        assert!(matches!(find("7"), SessionTarget::NotFound));
+        // Titles ignore case; a saved row of an open session counts once, as the open one.
+        assert!(matches!(find("sky SHADER"), SessionTarget::Live(7)));
+        assert!(matches!(find("sky"), SessionTarget::ManyLive(n) if n == [2, 3]));
+        // The session already shown gives way to another match, unless it is the better one.
+        assert!(matches!(find("auth"), SessionTarget::Saved(s) if s.id == "abcd-1"));
+        assert!(matches!(find("auth fix"), SessionTarget::Live(3)));
+        assert!(matches!(find("abce"), SessionTarget::Saved(s) if s.id == "abce-2"));
+        assert!(matches!(find("release"), SessionTarget::ManySaved));
+        assert!(matches!(find("nothing like it"), SessionTarget::NotFound));
     }
 }

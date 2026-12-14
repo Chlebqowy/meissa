@@ -343,6 +343,7 @@ async fn run(
                         Effect::NewSession => app.new_session(),
                         Effect::OpenSession(session) => app.open_session(&session),
                         Effect::ResumeId(id) => app.resume_by_id(&id),
+                        Effect::GoToSession(query) => app.go_to_session(&query),
                         Effect::ContinueSession => app.continue_session(),
                         Effect::SelectSession(id) => {
                             app.select_session(id);
