@@ -1,4 +1,4 @@
-//! Meissa's mark (see `icon.rs`): Acrux's sun made lighter and dimmer. A small
+//! Meissa's mark (see `main.rs`): Acrux's sun made lighter and dimmer. A small
 //! blue-white star with thin diffraction spikes, inside a faint ring (λ Orionis, Meissa, sits in
 //! a ring of dust), and one small companion on the ring where Acrux has its planet.
 

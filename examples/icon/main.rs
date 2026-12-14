@@ -7,11 +7,9 @@
 
 // egui_kittest needs `accesskit`, which Android builds don't have.
 #[cfg(not(target_os = "android"))]
-#[path = "headless.rs"]
 mod headless;
 
 #[cfg(not(target_os = "android"))]
-#[path = "mark.rs"]
 mod mark;
 
 #[cfg(not(target_os = "android"))]

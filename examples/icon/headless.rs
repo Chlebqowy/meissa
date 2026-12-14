@@ -1,4 +1,4 @@
-//! The icon renderer itself (see `icon.rs`), from Acrux's `examples/icon/headless.rs`.
+//! The icon renderer itself (see `main.rs`), from Acrux's `examples/icon/headless.rs`.
 
 use std::path::Path;
 

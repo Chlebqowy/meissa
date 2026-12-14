@@ -63,7 +63,7 @@ src/screenshot.rs  TestBackend -> PNG in the terminal font (JetBrainsMono Nerd F
 src/clipboard.rs   system clipboard through OS tools
 src/mode.rs        Acrux's modes (composer, conversation, sidebar, inspector, settings)
 src/shortcuts.rs   key bindings on Acrux's keymap types
-examples/          the icon generator (icon.rs renders, mark.rs draws the star)
+examples/icon/     the icon generator (headless.rs renders, mark.rs draws the star)
 plan/              open work
 src/workspace.rs   Workspace picker path input, disk folder suggestions, and Tab completion
 src/ui/            Deck's renderers: mod (shell, breakpoints, COLUMN, BUSY), sidebar, stream,
