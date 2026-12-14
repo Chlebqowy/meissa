@@ -2,17 +2,19 @@
 
 **Purpose:** Meissa (λ Orionis: smaller and dimmer than Acrux) is Acrux's terminal sibling: a
 lighter ratatui TUI for coding agents (Antigravity, Claude Code, Codex, Kimi, local LLMs). It started
-as a copy of Orbit Deck (`~/Projects/agytui`) and runs Acrux's engine (`acrux::orbit`). One agent
-session, no tabs; every Deck navigation (sidebar, inspector, palette, pickers, settings, keys
-sheet, agent setup) is kept. The only animation is the composer hairline breathing while the
-agent works.
+as a copy of Orbit Deck (`~/Projects/agytui`) and runs Acrux's engine (`acrux::orbit`). No tab strip,
+with Acrux's multi-session background parking (running turns, approvals, queued prompts, and drafts
+stay alive when switching or starting sessions, listed in Inspector → Active sessions); every Deck
+navigation (sidebar, inspector, palette, pickers, settings, keys sheet, agent setup) is kept. The
+only animation is the composer hairline breathing while the agent works.
 
 ## Build, run, test
 
 ```sh
-cargo run                                 # [-- --backend claude --cwd <dir> [-c | -r <id>] [--theme slate]]
+cargo run                                 # [-- --backend claude --cwd <dir> [-c | -r <id>] [--theme slate] [--config file.toml]]
+cargo run -- --dump-config                # print commented meissa.toml with every available value
 cargo build && target/debug/meissa --demo populated --screenshot screenshots/x.png --size 140x44
-    [--palette | --picker model | --settings | --keys | --setup | --focus sidebar]
+    [--palette | --picker model | --settings [--settings-tab config] | --keys | --setup | --focus sidebar]
     [--links share|pair|peers|join|rc]     # the Links sheet, with demo peers
     [--markdown assets/sample.md]          # append a reply (markdown checks)
 cargo test                                # deliberately tiny (one frame, one size)
@@ -46,15 +48,22 @@ packages up to v4.2.0-b; `packaging/` and `release.yml` in Acrux's history show 
 
 ```
 src/main.rs        CLI, terminal setup, the event loop (keys, mouse, engine wake-ups, 100 ms tick)
-src/app.rs         ★ App: the engine tab handle + Meissa's UI fields; refresh() / commit()
-src/keys.rs        Deck's key handlers on the merged view; engine work becomes `Cmd`s (Effect)
+src/app.rs         ★ App: active + parked engine session slots, global UI fields, refresh() / commit()
+src/sessions.rs    Multi-session slots (`SessionSlot`), per-session UI state (`SessionLocal`),
+                   `ActiveSession` snapshots, status badges, and Inspector section navigation
+src/keys.rs        Deck's key handlers on the merged view; engine work becomes `Cmd`s / session `Effect`s
+                   (a bare `/` opens the composer's scrolling popup with every command)
+src/meissa_config.rs  Meissa's dedicated human-editable `meissa.toml` (`~/.config/acrux-ai/meissa.toml`,
+                   `--config`, `--dump-config`, `/reload-config`): only Meissa-applicable settings
+                   (no Acrux desktop-only options), inline docs, `CONFIG_SPEC` for Settings > Config,
+                   and `[Meissa runtime]` / `MEISSA_CAPABILITIES.md` agent awareness registration
 src/mode.rs        Acrux's mode system (Composer, Conversation, Sidebar, Inspector, Settings),
-                   derived from state, with `/<name>-mode` commands and the 1-line mode guide strip
-src/settings.rs    Acrux's tabbed Settings sheet (General, Look, Conversation, Agents, Sync, About):
-                   edits shared `AppConfig` (`config.toml`) and applicable `Prefs` fields (`prefs.toml`
-                   via `Prefs::update`)
-src/shortcuts.rs   Honours Acrux's saved shortcut overrides (`prefs.toml` `shortcuts`) in Meissa's
-                   key dispatch and F1 Keys sheet
+                   derived from state, with `/<name>-mode` commands and the 1-2 line mode + switch guide
+src/settings.rs    Acrux's tabbed Settings sheet (General, Look, Conversation, Agents, Sync, Config,
+                   About): edits `meissa.toml`, syncs shared `config.toml` / `prefs.toml`, and shows
+                   every available `meissa.toml` key & allowed value in Config (`/config-help`)
+src/shortcuts.rs   Honours shortcut overrides (`meissa.toml` `[shortcuts]` / `prefs.toml`) in Meissa's
+                   key dispatch, mode guide, and F1 Keys sheet
 src/links.rs       Links sheet state and keys (Ctrl+Y): sharing + pairing, saved peers, Claude RC
 src/theme.rs       Acrux's theme with ratatui colours (a mirror struct + wrapped helpers)
 src/icon.rs        the icon on the home screen via ratatui-image (thread-local picker + cache)
@@ -75,16 +84,23 @@ site/              the Meissa website (static, not deployed)
 
 ## Data flow
 
-`core::spawn_tab` (Acrux) owns the real `AppState` and the agent on tokio and publishes
-`Arc<AppState>` snapshots, waking Meissa through the repaint callback. Deck's renderers and
-key handlers expect one mutable `AppState`, so `App` keeps:
+`core::spawn_tab` / `core::spawn_tab_with_model_mode` (Acrux) runs each live session on tokio and
+publishes `Arc<AppState>` snapshots, waking Meissa through the shared repaint callback. Displaced
+sessions that are working, waiting for approval/question, connecting, sharing remotely, or holding
+queued prompts or a composer draft stay parked in `App::parked` (shut down cleanly on exit or via
+Inspector `x`/`Delete`), matching Acrux's session parking. Deck's renderers and key handlers expect
+one mutable `AppState`, so `App` keeps:
 
-* `local`: Meissa's UI fields (focus, composer buffer, scroll, overlays and their indexes,
-  theme, should_quit), listed once in the `ui_fields!` macro;
-* `view`: rebuilt by `refresh()` each frame = snapshot + UI fields, plus Meissa's toast, a
-  pending config, Acrux-only slash commands removed, the link hue snapped (no animation);
-* keys edit `view`; `commit()` copies the UI fields back and sends a changed config as
-  `Cmd::Config` (and the usage budgets to `Globals::caps`).
+* `local`: Meissa's global UI fields (focus, overlays and their indexes, theme, should_quit), listed
+  once in `global_ui_fields!`;
+* `SessionLocal` on each `SessionSlot`: per-session UI fields (composer draft, cursor, undo/redo,
+  prompt history navigation, stream scroll, tool cursor) preserved across switches;
+* `view`: rebuilt by `refresh()` each frame = active snapshot + global + per-session UI fields, plus
+  Meissa's toast, a pending config, Acrux-only slash commands removed, the link hue snapped;
+* `active_sessions`: live sessions (active + parked) in stable creation order, rendered in Inspector
+  → Active sessions, Sidebar live badges, and the Statusbar background pill;
+* keys edit `view`; `commit()` copies global and per-session UI fields back and sends a changed
+  config as `Cmd::Config` to every live session (and the usage budgets to `Globals::caps`).
 
 Engine-raised overlays (`/settings`, `/model`, `/quit`, `/theme`, ...) are adopted on their
 rising edge in `adopt()`, then cleared in the engine (`DismissOverlays`, `ClosePicker`).
@@ -106,7 +122,9 @@ rising edge in `adopt()`, then cleared in the engine (`DismissOverlays`, `CloseP
 
 * Its own repo, linking the `acrux` crate at a pinned commit instead of copying the engine. The
   price is that `acrux` (with eframe) is compiled too, and Acrux's fixes arrive only on a sync.
-* The engine's config is shared with Acrux (`~/.config/acrux-ai`): theme, agents, budgets.
+* Meissa has its own human-editable `meissa.toml` (`~/.config/acrux-ai/meissa.toml`, `--config`,
+  `--dump-config`) with only Meissa-applicable settings, seeded from and synced with Acrux's
+  shared `config.toml` and `prefs.toml` (leaving Acrux desktop-only options untouched).
 * Dropped from Deck: tiled panes, the raw protocol log drawer, spinners and the hue transition.
 * Tests stay light (one frame at one size): it is developed on a laptop.
 

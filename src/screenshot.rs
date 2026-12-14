@@ -26,7 +26,9 @@ pub fn render_to_png(
 ) -> Result<Vec<String>> {
     let backend = TestBackend::new(cols, rows);
     let mut terminal = Terminal::new(backend)?;
-    terminal.draw(|frame| ui::render(frame, state, links, settings))?;
+    let sessions = crate::sessions::snapshot_from_single(state);
+    let nav = crate::sessions::InspectorNav::default();
+    terminal.draw(|frame| ui::render(frame, state, links, settings, &sessions, &nav))?;
     let buf = terminal.backend().buffer().clone();
 
     let findings = audit_no_double_borders(&buf);
@@ -344,7 +346,9 @@ mod tests {
         apply_demo(&mut state, DemoScenario::Populated);
         let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
         let settings = crate::settings::SettingsSheet::new(true);
-        terminal.draw(|frame| ui::render(frame, &state, &Default::default(), &settings)).unwrap();
+        let sessions = crate::sessions::snapshot_from_single(&state);
+        let nav = crate::sessions::InspectorNav::default();
+        terminal.draw(|frame| ui::render(frame, &state, &Default::default(), &settings, &sessions, &nav)).unwrap();
         let issues = audit_no_double_borders(terminal.backend().buffer());
         assert!(issues.is_empty(), "{issues:?}");
     }

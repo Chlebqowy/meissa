@@ -422,6 +422,7 @@ pub fn render_keybinds_modal(
     area: Rect,
     state: &AppState,
     overrides: &std::collections::BTreeMap<String, String>,
+    config_path: &str,
 ) {
     let themed = crate::theme::of(state);
     let t = &themed;
@@ -464,6 +465,8 @@ pub fn render_keybinds_modal(
                 ("Show or hide sidebar (/sidebar)", "Ctrl+Shift+B"),
                 ("Show or hide inspector (/inspector)", "Ctrl+Shift+I"),
                 ("Next / previous theme (/theme)", "Ctrl+T · Ctrl+Shift+T"),
+                ("Config file & all values (/config-help)", "Ctrl+, (Config tab)"),
+                ("Reload meissa.toml (/reload-config)", "/reload-config"),
                 ("Cycle pane focus", "Tab / Shift+Tab"),
                 ("Quit Meissa (/exit)", "Ctrl+Q"),
             ],
@@ -480,6 +483,7 @@ pub fn render_keybinds_modal(
                 ("Check for agents again", "Shift+F5"),
                 ("Model / Mode / Reasoning effort", "Ctrl+M · Ctrl+O · Ctrl+E"),
                 ("New session (/new) · Resume (/resume)", "Ctrl+N · Ctrl+S"),
+                ("Previous / next active session", "Alt+[ · Alt+]"),
                 ("Agent Setup & Auth (/setup)", "Ctrl+U"),
                 ("Pause or resume work (/pause)", "Alt+Z"),
                 ("Rollover macro (/rollover)", "Ctrl+H"),
@@ -494,7 +498,7 @@ pub fn render_keybinds_modal(
                 ("Scroll up / down", "↑ ↓ · k j · PageUp/Dn"),
                 ("Jump to top / latest", "g / Home · G / End · Alt+PgUp/Dn"),
                 ("Previous / next tool", "[ / ] · Alt+K / Alt+J"),
-                ("Toggle selected tool", "o / Enter / Space · Alt+O"),
+                ("Fold / unfold tool or thought", "← → · h l · o / Enter / Space"),
                 ("Show or hide latest thinking (/thought)", "t · Ctrl+R"),
                 ("Copy latest reply", "c / Shift+C"),
                 ("Allow once / Always allow / Deny", "y / a / n · Alt+Y / A / N · Ctrl+K"),
@@ -514,8 +518,10 @@ pub fn render_keybinds_modal(
         (
             "Inspector mode",
             &[
-                ("Choose tool", "↑ ↓ · k j"),
-                ("Toggle tool details", "Enter / Space"),
+                ("Switch section (Active sessions / Tools)", "← → · h l · Tab · 1 2"),
+                ("Choose session or tool", "↑ ↓ · k j"),
+                ("Switch session / toggle tool", "Enter / Space"),
+                ("New / close active session", "n · x / Delete"),
                 ("Refresh usage limits", "r"),
                 ("Back to Composer mode", "i / Esc"),
             ],
@@ -523,9 +529,9 @@ pub fn render_keybinds_modal(
         (
             "Settings mode",
             &[
-                ("Switch / jump to Settings tab", "Tab / Shift+Tab · 1 … 6"),
+                ("Switch / jump to Settings tab", "Tab / Shift+Tab · 1 … 7"),
                 ("Select row / adjust value", "↑ ↓ · k j · ← → · h l"),
-                ("Edit text value / activate / close", "Enter / Space · Esc"),
+                ("Edit value / reload meissa.toml / close", "Enter / Space · r · Esc"),
             ],
         ),
         (
@@ -552,6 +558,13 @@ pub fn render_keybinds_modal(
             Style::default().fg(t.text_muted),
         ),
     ]));
+    lines.push(Line::from(Span::styled(
+        truncate_ellipsis(
+            &format!("Shortcuts: [shortcuts] in {config_path}  ·  /config-help"),
+            max_w,
+        ),
+        Style::default().fg(t.text_muted),
+    )));
     lines.push(Line::from(Span::styled(
         "─".repeat(max_w),
         Style::default().fg(t.border),
@@ -584,7 +597,7 @@ pub fn render_keybinds_modal(
         }
     }
 
-    let body_h = inner.height.saturating_sub(2) as usize;
+    let body_h = inner.height.saturating_sub(3) as usize;
     let max_scroll = body.len().saturating_sub(body_h) as u16;
     let scroll = state.keybinds_scroll.min(max_scroll) as usize;
     lines.extend(body.into_iter().skip(scroll).take(body_h));

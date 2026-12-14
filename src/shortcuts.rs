@@ -32,12 +32,25 @@ pub fn remap(key: KeyEvent, overrides: &BTreeMap<String, String>) -> Option<KeyE
     if old_rebound { None } else { Some(key) }
 }
 
-/// Replaces any single key spec token matching an entry in `overrides` with its custom label.
+/// Replaces every key spec token in `raw` (including compound strings separated by `" · "` or
+/// `" / "`) matching an entry in `overrides` with its custom label.
 pub fn display_key(raw: &str, overrides: &BTreeMap<String, String>) -> String {
     if overrides.is_empty() {
         return raw.to_string();
     }
-    if let Ok(spec) = KeySpec::parse(raw) {
+    raw.split(" · ")
+        .map(|part| {
+            part.split(" / ")
+                .map(|tok| remap_token(tok.trim(), overrides))
+                .collect::<Vec<_>>()
+                .join(" / ")
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn remap_token(tok: &str, overrides: &BTreeMap<String, String>) -> String {
+    if let Ok(spec) = KeySpec::parse(tok) {
         let key = spec.to_string();
         if let Some(custom) = overrides.get(&key)
             && let Ok(parsed) = KeySpec::parse(custom.trim())
@@ -45,7 +58,7 @@ pub fn display_key(raw: &str, overrides: &BTreeMap<String, String>) -> String {
             return parsed.to_string();
         }
     }
-    raw.to_string()
+    tok.to_string()
 }
 
 fn same_spec(a: KeySpec, b: KeySpec) -> bool {
@@ -198,5 +211,6 @@ mod tests {
         let old = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL);
         assert!(remap(old, &overrides).is_none());
         assert_eq!(display_key("Ctrl+T", &overrides), "F8");
+        assert_eq!(display_key("Ctrl+T · Ctrl+Shift+T", &overrides), "F8 · Ctrl+Shift+T");
     }
 }

@@ -1,3 +1,4 @@
+use crate::sessions::{ActiveSession, SessionStatus};
 use crate::ui::section_header;
 use crate::state::{truncate_ellipsis, AppState, FocusPane, SidebarSection};
 use ratatui::layout::Rect;
@@ -8,7 +9,7 @@ use ratatui::widgets::{Block, Borders, Padding, Paragraph};
 use ratatui::Frame;
 use std::path::Path;
 
-pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
+pub fn render(frame: &mut Frame, area: Rect, state: &AppState, active_sessions: &[ActiveSession]) {
     let themed = crate::theme::of(state);
     let t = &themed;
     let focused = state.focus == FocusPane::Sidebar;
@@ -28,15 +29,32 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     let max_w = inner.width as usize;
     let mut lines: Vec<Line<'static>> = Vec::new();
 
-    // App wordmark (engine gradient) + theme mode
-    let mut wm = vec![Span::styled("◎ ", Style::default().fg(t.ramp.0))];
-    wm.extend(t.gradient_spans("Meissa", true, None));
-    wm.push(Span::styled(
-        format!("  {}", t.mode.label()),
-        Style::default().fg(t.text_muted),
-    ));
-    lines.push(Line::from(wm));
-    lines.push(Line::from(""));
+    // App logo (top-left, replacing the ◎ symbol) + wordmark (engine gradient) + theme mode
+    let icon = crate::icon::size_for(2);
+    let show_icon = inner.width >= icon.width + 8 && inner.height >= 8;
+    if show_icon {
+        let indent = " ".repeat((icon.width + 1) as usize);
+        let mut row0 = vec![Span::raw(indent.clone())];
+        row0.extend(t.gradient_spans("Meissa", true, None));
+        let row1 = vec![
+            Span::raw(indent),
+            Span::styled(
+                truncate_ellipsis(t.mode.label(), max_w.saturating_sub(icon.width as usize + 1)),
+                Style::default().fg(t.text_muted),
+            ),
+        ];
+        lines.push(Line::from(row0));
+        lines.push(Line::from(row1));
+        lines.push(Line::from(""));
+    } else {
+        let mut wm = t.gradient_spans("Meissa", true, None);
+        wm.push(Span::styled(
+            format!("  {}", t.mode.label()),
+            Style::default().fg(t.text_muted),
+        ));
+        lines.push(Line::from(wm));
+        lines.push(Line::from(""));
+    }
 
     // Section 1: Workspaces
     lines.push(section_header(
@@ -61,7 +79,8 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
 
     // Section 2: Sessions (gets priority over Commands for vertical room)
     let ws_rows = state.workspaces.len().min(4);
-    let base = 2 + (1 + ws_rows + 1) + 2 + 5 + 1;
+    let hdr_rows = if show_icon { 3 } else { 2 };
+    let base = hdr_rows + (1 + ws_rows + 1) + 2 + 5 + 1;
     let avail = (inner.height as usize).saturating_sub(base);
     let sess_cap = avail.saturating_sub(3).clamp(4, 10);
     let sess_focused = focused && state.sidebar_section == SidebarSection::Sessions;
@@ -93,9 +112,16 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
         };
         for (off, sess) in state.sessions.iter().skip(start).take(sess_cap).enumerate() {
             let i = start + off;
-            let active = state.session_id.as_deref() == Some(sess.id.as_str());
+            let active = sess.matches(state.backend, state.selected_session_id());
             let selected = sess_focused && state.sidebar_index == i;
-            lines.push(sidebar_row(&sess.title, active, selected, max_w, t));
+            let live_badge = active_sessions
+                .iter()
+                .find(|live| live.matches_summary(sess))
+                .and_then(|live| match live.status {
+                    SessionStatus::Idle => None,
+                    st => Some((st.glyph(), st.color(t))),
+                });
+            lines.push(sidebar_session_row(&sess.title, active, selected, live_badge, max_w, t));
         }
     }
     lines.push(Line::from(""));
@@ -143,23 +169,34 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     ]));
     lines.push(Line::from(""));
 
-    // Section 4: Quick slash commands (scrollable)
-    let cmd_focused = focused && state.sidebar_section == SidebarSection::Commands;
+    // Section 4: Quick slash commands (scrollable via Sidebar keys or mouse wheel over sidebar)
+    let cmd_section = state.sidebar_section == SidebarSection::Commands;
+    let cmd_focused = focused && cmd_section;
     let total_cmds = state.slash_commands.len();
-    let max_cmds = (inner.height as usize).saturating_sub(lines.len() + 2).clamp(3, 12);
-    let cmd_sel = if cmd_focused {
+    let max_cmds = (inner.height as usize).saturating_sub(lines.len() + 1).max(3);
+    let cmd_sel = if cmd_section {
         state.sidebar_index.min(total_cmds.saturating_sub(1))
     } else {
         0
     };
-    let cmd_start = if cmd_focused && cmd_sel >= max_cmds {
+    let cmd_start = if cmd_section && cmd_sel >= max_cmds {
         (cmd_sel + 1 - max_cmds).min(total_cmds.saturating_sub(max_cmds))
     } else {
         0
     };
 
-    let cmd_count = if cmd_focused && total_cmds > max_cmds {
-        format!("{}/{total_cmds}", cmd_sel + 1)
+    let cmd_count = if total_cmds > max_cmds {
+        let arrow = match (cmd_start > 0, cmd_start + max_cmds < total_cmds) {
+            (true, true) => " ↑↓",
+            (true, false) => " ↑",
+            (false, true) => " ↓",
+            (false, false) => "",
+        };
+        if cmd_section && (cmd_focused || cmd_start > 0) {
+            format!("{}/{total_cmds}{arrow}", cmd_sel + 1)
+        } else {
+            format!("{total_cmds}{arrow}")
+        }
     } else {
         total_cmds.to_string()
     };
@@ -195,6 +232,14 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     }
 
     frame.render_widget(Paragraph::new(lines).style(Style::default().bg(t.surface)), inner);
+    if show_icon {
+        crate::icon::draw(
+            frame,
+            Rect::new(inner.x, inner.y, icon.width, icon.height),
+            state.backend,
+            t.surface,
+        );
+    }
 }
 
 fn sidebar_row(
@@ -228,5 +273,52 @@ fn sidebar_row(
         spans.push(Span::styled(shown, text_style(row_bg)));
         spans.push(Span::styled(" ".repeat(pad), Style::default().bg(row_bg)));
     }
+    Line::from(spans)
+}
+
+fn sidebar_session_row(
+    label: &str,
+    active: bool,
+    selected: bool,
+    badge: Option<(&'static str, ratatui::style::Color)>,
+    max_w: usize,
+    t: &crate::theme::Theme,
+) -> Line<'static> {
+    let Some((glyph, badge_col)) = badge else {
+        return sidebar_row(label, active, selected, max_w, t);
+    };
+    let row_bg = if selected { t.surface_active } else { t.surface };
+    let marker = if active || selected { "▌ " } else { "  " };
+    let marker_color = if active || selected { t.accent } else { t.surface };
+    let text_color = if active || selected { t.text } else { t.text_secondary };
+    let text_mod = if active { Modifier::BOLD } else { Modifier::empty() };
+
+    let badge_w = glyph.chars().count() + 1;
+    let shown = truncate_ellipsis(label, max_w.saturating_sub(3 + badge_w));
+    let pad = max_w.saturating_sub(2 + shown.chars().count() + badge_w);
+    let total = 2 + shown.chars().count() + pad + badge_w;
+    let bg_at = |col: usize| if selected { t.row_bg_at(col, total) } else { row_bg };
+    let text_style = |bg| Style::default().fg(text_color).bg(bg).add_modifier(text_mod);
+
+    let mut spans = vec![Span::styled(
+        marker,
+        Style::default().fg(marker_color).bg(bg_at(0)),
+    )];
+    if selected {
+        let cells: Vec<char> = format!("{shown}{}", " ".repeat(pad)).chars().collect();
+        for (i, ch) in cells.iter().enumerate() {
+            spans.push(Span::styled(ch.to_string(), text_style(bg_at(i + 2))));
+        }
+    } else {
+        spans.push(Span::styled(shown, text_style(row_bg)));
+        spans.push(Span::styled(" ".repeat(pad), Style::default().bg(row_bg)));
+    }
+    spans.push(Span::styled(
+        format!(" {glyph}"),
+        Style::default()
+            .fg(badge_col)
+            .bg(bg_at(total.saturating_sub(badge_w)))
+            .add_modifier(Modifier::BOLD),
+    ));
     Line::from(spans)
 }

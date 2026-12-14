@@ -1,5 +1,5 @@
 //! Meissa: Acrux's terminal sibling. Orbit Deck's TUI (`~/Projects/agytui`), lighter, driving
-//! Acrux's engine (`acrux::orbit`): one agent session, no tabs.
+//! Acrux's engine (`acrux::orbit`) with multi-session background parking (no tab strip).
 
 mod app;
 mod clipboard;
@@ -7,8 +7,10 @@ mod icon;
 mod keys;
 mod links;
 mod markdown;
+mod meissa_config;
 mod mode;
 mod screenshot;
+mod sessions;
 mod settings;
 mod shortcuts;
 mod theme;
@@ -45,6 +47,7 @@ use tokio::sync::mpsc;
 use crate::app::App;
 use crate::keys::{Effect, Keys};
 use crate::links::Links;
+use crate::meissa_config::{MeissaConfig, display_path};
 use crate::settings::{Page as SettingsPage, SettingsSheet};
 
 const TITLE: &str = "Meissa";
@@ -61,6 +64,12 @@ struct Cli {
     /// Theme for this run (dark, black-hole, slate, light, aurora, paper, custom)
     #[arg(long)]
     theme: Option<String>,
+    /// Path to a Meissa config file (defaults to ~/.config/acrux-ai/meissa.toml)
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Print the fully commented meissa.toml with every available setting and exit
+    #[arg(long)]
+    dump_config: bool,
     /// Continue the most recent session
     #[arg(short = 'c', long = "continue")]
     continue_session: bool,
@@ -85,7 +94,7 @@ struct Cli {
     /// Open Settings (screenshots)
     #[arg(long)]
     settings: bool,
-    /// Settings tab to show (general, look, conversation, agents, sync, about)
+    /// Settings tab to show (general, look, conversation, agents, sync, config, about)
     #[arg(long)]
     settings_tab: Option<String>,
     /// Open the keybindings sheet (screenshots)
@@ -107,7 +116,25 @@ struct Cli {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let is_demo = cli.demo.is_some();
     let mut config = AppConfig::load();
+    let mut prefs = if is_demo {
+        acrux::ui::prefs::Prefs::demo()
+    } else {
+        acrux::ui::prefs::Prefs::load()
+    };
+    let loaded = MeissaConfig::load_or_init(cli.config.as_deref(), is_demo, &config, &prefs);
+    loaded.config.apply_to(&mut config, &mut prefs);
+
+    if cli.dump_config {
+        println!("# Path: {}", display_path(&loaded.path));
+        if let Some(warn) = &loaded.warning {
+            eprintln!("warning: {warn}");
+        }
+        print!("{}", loaded.config.render_commented());
+        return Ok(());
+    }
+
     if let Some(mode) = cli.theme.as_deref().and_then(ThemeMode::parse) {
         config.theme_mode = mode;
     }
@@ -119,11 +146,24 @@ fn main() -> Result<()> {
     // Meissa's UI fields start from a fresh state (the engine keeps its own).
     let mut local = AppState::new(cwd.clone(), config.clone());
     local.backend = backend;
+    if let Some(warn) = &loaded.warning {
+        local.set_toast(warn.clone());
+    } else if loaded.created {
+        local.set_toast(format!(
+            "Created {} (Ctrl+, Config tab lists all options)",
+            display_path(&loaded.path)
+        ));
+    }
     apply_cli_overlays(&cli, &mut local);
 
     if let Some(out) = &cli.screenshot {
-        return screenshot(&cli, local, out);
+        let sheet = SettingsSheet::from_loaded(&loaded, prefs, true);
+        return screenshot(&cli, local, sheet, out);
     }
+
+    // Tell every agent spawned inside Meissa that it is running in Meissa (not desktop Acrux)
+    // and point it to `meissa.toml` and `MEISSA_CAPABILITIES.md`.
+    crate::meissa_config::register_ai_runtime(&loaded.path);
 
     let rt = tokio::runtime::Runtime::new()?;
     let (wake_tx, wake_rx) = mpsc::unbounded_channel::<()>();
@@ -131,7 +171,7 @@ fn main() -> Result<()> {
         let _ = wake_tx.send(());
     });
     let (toast_tx, toast_rx) = mpsc::unbounded_channel::<String>();
-    let globals = if cli.demo.is_some() {
+    let globals = if is_demo {
         core::demo_globals(&config, repaint)
     } else {
         core::start_globals(rt.handle(), &config, repaint, toast_tx)
@@ -141,7 +181,7 @@ fn main() -> Result<()> {
         (None, true) => ResumeMode::ContinueLatest,
         _ => ResumeMode::Fresh,
     };
-    if cli.demo.is_none() {
+    if !is_demo {
         config.push_workspace(&cwd);
     }
     let spec = TabSpec { backend, cwd, resume, demo: cli.demo.clone() };
@@ -155,15 +195,17 @@ fn main() -> Result<()> {
     terminal.clear()?;
 
     let mut app = App::new(
+        rt.handle().clone(),
+        cli.demo.clone(),
         tab,
         globals,
         local,
-        Links::new(cli.demo.is_some()),
-        SettingsSheet::new(cli.demo.is_some()),
+        Links::new(is_demo),
+        SettingsSheet::from_loaded(&loaded, prefs, is_demo),
     );
     let result = rt.block_on(run(&mut terminal, &mut app, wake_rx, toast_rx));
 
-    app.send(Cmd::Shutdown);
+    app.shutdown_all();
     // Remote Control stops with Meissa, as it does with Acrux.
     acrux::orbit::claude_rc::stop();
     disable_raw_mode()?;
@@ -192,7 +234,7 @@ fn apply_cli_overlays(cli: &Cli, s: &mut AppState) {
 }
 
 /// Headless frame: the demo state drawn directly (no engine task).
-fn screenshot(cli: &Cli, mut s: AppState, out: &std::path::Path) -> Result<()> {
+fn screenshot(cli: &Cli, mut s: AppState, mut settings: SettingsSheet, out: &std::path::Path) -> Result<()> {
     s.agent_registry = AgentRegistry::detect("agy", "claude", "codex", "kimi", &s.config.ollama_url);
     if let Some(scenario) = cli.demo.as_deref().and_then(demo::DemoScenario::parse) {
         let backend = s.backend;
@@ -226,7 +268,6 @@ fn screenshot(cli: &Cli, mut s: AppState, out: &std::path::Path) -> Result<()> {
     if let Some(which) = cli.links.as_deref() {
         links.demo(which, &mut s);
     }
-    let mut settings = SettingsSheet::new(true);
     if let Some(tab) = cli.settings_tab.as_deref().and_then(SettingsPage::parse) {
         s.show_settings = true;
         settings.open(Some(tab));
@@ -255,7 +296,16 @@ async fn run(
     let mut ticker = tokio::time::interval(Duration::from_millis(100));
     loop {
         app.refresh();
-        terminal.draw(|frame| ui::render(frame, &app.view, &app.links, &app.settings))?;
+        terminal.draw(|frame| {
+            ui::render(
+                frame,
+                &app.view,
+                &app.links,
+                &app.settings,
+                &app.active_sessions,
+                &app.inspector_nav,
+            )
+        })?;
         if app.view.should_quit {
             return Ok(());
         }
@@ -275,18 +325,32 @@ async fn run(
                     s: &mut app.view,
                     links: &mut app.links,
                     settings: &mut app.settings,
+                    active_sessions: &app.active_sessions,
+                    inspector_nav: &mut app.inspector_nav,
                     out: Vec::new(),
                 };
+                let term_w = terminal.size().map(|sz| sz.width).unwrap_or(0);
                 match event {
                     Event::Key(key) if key.kind == KeyEventKind::Press => keys.key(key),
-                    Event::Mouse(mouse) => keys.mouse(mouse.kind),
+                    Event::Mouse(mouse) => keys.mouse(mouse, term_w),
                     _ => {}
                 }
                 let effects = std::mem::take(&mut keys.out);
                 app.commit();
                 for effect in effects {
                     match effect {
-                        Effect::Cmd(cmd) => app.send(cmd),
+                        Effect::Cmd(cmd) => app.handle_cmd(cmd),
+                        Effect::NewSession => app.new_session(),
+                        Effect::OpenSession(session) => app.open_session(&session),
+                        Effect::ResumeId(id) => app.resume_by_id(&id),
+                        Effect::ContinueSession => app.continue_session(),
+                        Effect::SelectSession(id) => {
+                            app.select_session(id);
+                        }
+                        Effect::CloseSession(id) => {
+                            app.close_session(id);
+                        }
+                        Effect::CycleSession(step) => app.cycle_session(step),
                         Effect::Setup(kind, auth) => setup_in_terminal(terminal, app, kind, auth)?,
                         Effect::RefreshUsage => {
                             if app.view.remote_peer {

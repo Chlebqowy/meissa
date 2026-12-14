@@ -1,6 +1,9 @@
-//! Acrux's Settings sheet in Meissa: tabbed pages (General, Look, Conversation, Agents, Sync, About)
-//! editing the shared `AppConfig` (`config.toml`) and the applicable slice of Acrux's `Prefs`
-//! (`prefs.toml`), leaving Acrux-only fields (tabs, editor, files, terminal, app tabs) untouched.
+//! Acrux's Settings sheet in Meissa: tabbed pages (General, Look, Conversation, Agents, Sync,
+//! Config, About) editing Meissa's own human-editable `meissa.toml` alongside the shared
+//! `AppConfig` (`config.toml`) and Meissa-relevant slice of `Prefs` (`prefs.toml`), leaving
+//! Acrux-only desktop fields untouched.
+
+use std::path::PathBuf;
 
 use acrux::orbit::acp::ModelOption;
 use acrux::orbit::backend::BackendKind;
@@ -13,6 +16,9 @@ use acrux::ui::chat_fold::FilesFoldMode;
 use acrux::ui::chat_subagents::SubagentVisibility;
 use acrux::ui::prefs::Prefs;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use crate::clipboard::clipboard_set;
+use crate::meissa_config::{CONFIG_SPEC, ConfigSpecEntry, LoadedConfig, MeissaConfig, display_path};
 
 const AGENTS: [BackendKind; 5] = [
     BackendKind::Agy,
@@ -34,16 +40,18 @@ pub enum Page {
     Conversation,
     Agents,
     Sync,
+    Config,
     About,
 }
 
 impl Page {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::General,
         Self::Look,
         Self::Conversation,
         Self::Agents,
         Self::Sync,
+        Self::Config,
         Self::About,
     ];
 
@@ -54,6 +62,7 @@ impl Page {
             Self::Conversation => "Conversation",
             Self::Agents => "Agents",
             Self::Sync => "Sync",
+            Self::Config => "Config",
             Self::About => "About",
         }
     }
@@ -65,6 +74,7 @@ impl Page {
             "conversation" | "chat" | "ui" => Some(Self::Conversation),
             "agents" | "agent" | "models" => Some(Self::Agents),
             "sync" | "cloud" => Some(Self::Sync),
+            "config" | "cfg" | "file" | "values" | "meissa" => Some(Self::Config),
             "about" | "info" => Some(Self::About),
             _ => None,
         }
@@ -104,6 +114,8 @@ pub enum SettingId {
     ExpandTools,
     SubagentVisibility,
     FilesFoldDefault,
+    AutoTitle,
+    TitlePrompt,
     // Agents
     DefaultAgent,
     DefaultEffort,
@@ -133,6 +145,11 @@ pub enum SettingId {
     LiteBranches,
     MergeBranch,
     SyncNow,
+    // Config file & reference
+    CopyConfigPath,
+    ReloadConfig,
+    WriteConfig,
+    ConfigSpec(usize),
     // About (read-only)
     ReadOnly,
 }
@@ -154,10 +171,13 @@ pub struct SettingsSheet {
     pub editing: bool,
     pub buf: String,
     pub prefs: Prefs,
+    pub config_path: PathBuf,
+    custom_path: bool,
     demo: bool,
 }
 
 impl SettingsSheet {
+    #[cfg(test)]
     pub fn new(demo: bool) -> Self {
         let prefs = if demo { Prefs::demo() } else { Prefs::load() };
         crate::theme::set_per_agent_colors(prefs.per_agent_colors);
@@ -168,22 +188,87 @@ impl SettingsSheet {
             editing: false,
             buf: String::new(),
             prefs,
+            config_path: MeissaConfig::default_path(),
+            custom_path: false,
             demo,
         }
     }
 
-    pub fn open(&mut self, page: Option<Page>) {
-        if !self.demo {
-            self.prefs = Prefs::load();
-            crate::theme::set_per_agent_colors(self.prefs.per_agent_colors);
-            acrux::orbit::notify::set_system_enabled(self.prefs.notify_system);
+    pub fn from_loaded(loaded: &LoadedConfig, prefs: Prefs, demo: bool) -> Self {
+        crate::theme::set_per_agent_colors(prefs.per_agent_colors);
+        acrux::orbit::notify::set_system_enabled(prefs.notify_system);
+        Self {
+            page: Page::General,
+            row: 0,
+            editing: false,
+            buf: String::new(),
+            prefs,
+            config_path: loaded.path.clone(),
+            custom_path: loaded.custom_path,
+            demo,
         }
+    }
+
+    pub fn config_path_display(&self) -> String {
+        display_path(&self.config_path)
+    }
+
+    pub fn open(&mut self, page: Option<Page>) {
         if let Some(p) = page {
             self.page = p;
         }
         self.row = 0;
         self.editing = false;
         self.buf.clear();
+    }
+
+    /// Persist `state.config` + `self.prefs` to `meissa.toml` (and shared `config.toml` when not
+    /// running with `--config` or `--demo`).
+    pub fn save_all(&self, cfg: &AppConfig) {
+        if self.demo {
+            return;
+        }
+        if !self.custom_path {
+            cfg.save();
+        }
+        let meissa_cfg = MeissaConfig::from_shared(cfg, &self.prefs);
+        let _ = meissa_cfg.save(&self.config_path);
+    }
+
+    /// Re-read `meissa.toml` from disk and apply every setting to the live state.
+    pub fn reload_from_disk(&mut self, state: &mut AppState) -> Result<String, String> {
+        let fallback = MeissaConfig::from_shared(&state.config, &self.prefs);
+        let reloaded = MeissaConfig::reload(&self.config_path, &fallback)?;
+        reloaded.apply_to(&mut state.config, &mut self.prefs);
+        state.show_sidebar = state.config.show_sidebar;
+        state.show_inspector = state.config.show_inspector;
+        state.theme = Theme::load(state.config.theme_mode);
+        if !self.demo && !self.custom_path {
+            state.config.save();
+            let prefs_copy = self.prefs.clone();
+            let _ = Prefs::update(|p| {
+                p.show_sidebar = prefs_copy.show_sidebar;
+                p.show_inspector = prefs_copy.show_inspector;
+                p.show_mode_tips = prefs_copy.show_mode_tips;
+                p.notify_system = prefs_copy.notify_system;
+                p.config_repo = prefs_copy.config_repo;
+                p.config_branch = prefs_copy.config_branch;
+                p.per_agent_colors = prefs_copy.per_agent_colors;
+                p.expand_tools_by_default = prefs_copy.expand_tools_by_default;
+                p.subagent_visibility = prefs_copy.subagent_visibility;
+                p.files_fold_default = prefs_copy.files_fold_default;
+                p.shortcuts = prefs_copy.shortcuts;
+            });
+        }
+        Ok(format!("Reloaded {}", self.config_path_display()))
+    }
+
+    /// Currently selected config spec entry on `Page::Config` (for the detail footer).
+    pub fn selected_spec(&self, state: &AppState) -> Option<&'static ConfigSpecEntry> {
+        match self.selected_id(state) {
+            Some(SettingId::ConfigSpec(idx)) => CONFIG_SPEC.get(idx),
+            _ => None,
+        }
     }
 
     pub fn scroll(&mut self, up: bool, state: &AppState) {
@@ -270,6 +355,14 @@ impl SettingsSheet {
                     "File list",
                     files_fold_label(p.files_fold_default).into(),
                     "←/→ cycle",
+                ),
+                Row::Section("Conversation titles"),
+                item(SettingId::AutoTitle, "Auto-title conversations", on_off(cfg.auto_title), "←/→ toggle"),
+                item(
+                    SettingId::TitlePrompt,
+                    "Custom title prompt",
+                    show_opt(&cfg.title_prompt, "(built-in default)"),
+                    "Enter edit",
                 ),
             ],
             Page::Agents => {
@@ -360,20 +453,73 @@ impl SettingsSheet {
                     item(SettingId::SyncNow, "Sync cloud & configs now", "/sync".into(), "Enter run"),
                 ]
             }
+            Page::Config => {
+                let snapshot = MeissaConfig::from_shared(cfg, p);
+                let mut rows = vec![
+                    Row::Section("Meissa config file (human-editable, Meissa-only)"),
+                    item(
+                        SettingId::CopyConfigPath,
+                        "Config file (meissa.toml)",
+                        self.config_path_display(),
+                        "Enter copy path",
+                    ),
+                    item(
+                        SettingId::ReloadConfig,
+                        "Reload meissa.toml from disk",
+                        "/reload-config".into(),
+                        "Enter / r reload",
+                    ),
+                    item(
+                        SettingId::WriteConfig,
+                        "Write commented meissa.toml",
+                        "--dump-config".into(),
+                        "Enter write",
+                    ),
+                    item(
+                        SettingId::ReadOnly,
+                        "Shared Acrux files",
+                        "config.toml · prefs.toml".into(),
+                        "same folder",
+                    ),
+                ];
+                let mut last_section = "";
+                for (idx, entry) in CONFIG_SPEC.iter().enumerate() {
+                    if entry.section != last_section {
+                        let header = match entry.section {
+                            "general" => "[general]",
+                            "look" => "[look]",
+                            "conversation" => "[conversation]",
+                            "agents" => "[agents]",
+                            "agents.default_models" => "[agents.default_models]",
+                            "agents.startup_modes" => "[agents.startup_modes]",
+                            "agents.model_efforts" => "[agents.model_efforts]",
+                            "sync" => "[sync]",
+                            "shortcuts" => "[shortcuts]",
+                            other => other,
+                        };
+                        rows.push(Row::Section(header));
+                        last_section = entry.section;
+                    }
+                    let val = snapshot.current_value(entry.section, entry.key);
+                    rows.push(item(SettingId::ConfigSpec(idx), entry.key, val, entry.values));
+                }
+                rows
+            }
             Page::About => {
                 let config_dir = acrux::config_dir()
-                    .map(|p| p.display().to_string())
+                    .map(|p| display_path(&p))
                     .unwrap_or_else(|| "~/.config/acrux-ai".into());
                 let state_dir = acrux::state_dir()
-                    .map(|p| p.display().to_string())
+                    .map(|p| display_path(&p))
                     .unwrap_or_else(|| "~/.local/state/acrux-ai".into());
                 vec![
                     Row::Section("Meissa"),
                     item(SettingId::ReadOnly, "Meissa version", env!("CARGO_PKG_VERSION").into(), ""),
                     item(SettingId::ReadOnly, "Acrux engine", acrux::APP_TITLE.into(), ""),
                     item(SettingId::ReadOnly, "PC link protocol", format!("P{}", acrux::PEER_COMPAT), ""),
-                    Row::Section("Storage (shared with Acrux)"),
-                    item(SettingId::ReadOnly, "Config directory", config_dir, ""),
+                    Row::Section("Config & storage"),
+                    item(SettingId::CopyConfigPath, "Meissa config file", self.config_path_display(), "Enter copy"),
+                    item(SettingId::ReadOnly, "Config directory", config_dir, "config.toml · prefs.toml"),
                     item(SettingId::ReadOnly, "State directory", state_dir, ""),
                 ]
             }
@@ -407,10 +553,17 @@ impl SettingsSheet {
                 self.row = 0;
                 return None;
             }
-            KeyCode::Char(c @ '1'..='6') if !ctrl => {
+            KeyCode::Char(c @ '1'..='7') if !ctrl => {
                 let idx = (c as u8 - b'1') as usize;
                 self.page = Page::ALL[idx];
                 self.row = 0;
+                return None;
+            }
+            KeyCode::Char('r') if !ctrl => {
+                match self.reload_from_disk(state) {
+                    Ok(msg) => state.set_toast(msg),
+                    Err(err) => state.set_toast(err),
+                }
                 return None;
             }
             KeyCode::Up | KeyCode::Char('k') => {
@@ -500,10 +653,40 @@ impl SettingsSheet {
                 state.show_settings = false;
                 return Some(Action::SyncNow);
             }
-            SettingId::ReadOnly => return None,
+            SettingId::CopyConfigPath => {
+                let path_str = self.config_path.display().to_string();
+                let ok = clipboard_set(&path_str);
+                state.set_toast(if ok {
+                    format!("Copied {}", self.config_path_display())
+                } else {
+                    format!("Config file: {}", self.config_path_display())
+                });
+                return None;
+            }
+            SettingId::ReloadConfig => {
+                match self.reload_from_disk(state) {
+                    Ok(msg) => state.set_toast(msg),
+                    Err(err) => state.set_toast(err),
+                }
+                return None;
+            }
+            SettingId::WriteConfig => {
+                if self.demo {
+                    state.set_toast("Demo mode does not write config files");
+                } else {
+                    let snapshot = MeissaConfig::from_shared(&state.config, &self.prefs);
+                    match snapshot.save(&self.config_path) {
+                        Ok(()) => state.set_toast(format!("Wrote {}", self.config_path_display())),
+                        Err(err) => state.set_toast(err),
+                    }
+                }
+                return None;
+            }
+            SettingId::ConfigSpec(_) | SettingId::ReadOnly => return None,
             // Editable text / numeric fields
             SettingId::ConfigRepo => self.begin_edit(self.prefs.config_repo.clone()),
             SettingId::ConfigBranch => self.begin_edit(self.prefs.config_branch.clone()),
+            SettingId::TitlePrompt => self.begin_edit(state.config.title_prompt.clone()),
             SettingId::DefaultModel(kind) => {
                 self.begin_edit(state.config.default_model_for(kind).unwrap_or_default());
             }
@@ -536,7 +719,8 @@ impl SettingsSheet {
             SettingId::ConfigRepo => {
                 self.prefs.config_repo = val.clone();
                 self.save_prefs(move |p| p.config_repo = val);
-                state.set_toast("Saved to prefs.toml");
+                self.save_meissa(&state.config);
+                state.set_toast(format!("Saved to {}", self.config_path_display()));
             }
             SettingId::ConfigBranch => {
                 let v = if val.is_empty() {
@@ -546,98 +730,104 @@ impl SettingsSheet {
                 };
                 self.prefs.config_branch = v.clone();
                 self.save_prefs(move |p| p.config_branch = v);
-                state.set_toast("Saved to prefs.toml");
+                self.save_meissa(&state.config);
+                state.set_toast(format!("Saved to {}", self.config_path_display()));
+            }
+            SettingId::TitlePrompt => {
+                state.config.title_prompt = val;
+                self.save_all(&state.config);
+                state.set_toast(format!("Saved to {}", self.config_path_display()));
             }
             SettingId::DefaultModel(kind) => {
                 if val.is_empty() {
                     state.config.default_models.remove(kind.short_label());
-                    state.config.save();
                 } else {
-                    state.config.set_default_model(kind, val);
+                    state.config.default_models.insert(kind.short_label().to_string(), val);
                 }
-                state.set_toast("Saved to config.toml");
+                self.save_all(&state.config);
+                state.set_toast(format!("Saved to {}", self.config_path_display()));
             }
             SettingId::OllamaUrl => {
                 if !val.is_empty() {
                     state.config.ollama_url = val;
-                    state.config.save();
-                    state.set_toast("Saved to config.toml");
+                    self.save_all(&state.config);
+                    state.set_toast(format!("Saved to {}", self.config_path_display()));
                 }
             }
             SettingId::Agy5hCap => {
                 if let Some(n) = parse_token_cap(&val) {
                     state.config.agy_5h_cap = n.max(100_000);
-                    state.config.save();
-                    state.set_toast("Saved to config.toml");
+                    self.save_all(&state.config);
+                    state.set_toast(format!("Saved to {}", self.config_path_display()));
                 }
             }
             SettingId::Agy7dCap => {
                 if let Some(n) = parse_token_cap(&val) {
                     state.config.agy_7d_cap = n.max(100_000);
-                    state.config.save();
-                    state.set_toast("Saved to config.toml");
+                    self.save_all(&state.config);
+                    state.set_toast(format!("Saved to {}", self.config_path_display()));
                 }
             }
             SettingId::Claude5hCap => {
                 if let Some(n) = parse_token_cap(&val) {
                     state.config.claude_5h_cap = n.max(100_000);
-                    state.config.save();
-                    state.set_toast("Saved to config.toml");
+                    self.save_all(&state.config);
+                    state.set_toast(format!("Saved to {}", self.config_path_display()));
                 }
             }
             SettingId::Claude7dCap => {
                 if let Some(n) = parse_token_cap(&val) {
                     state.config.claude_7d_cap = n.max(100_000);
-                    state.config.save();
-                    state.set_toast("Saved to config.toml");
+                    self.save_all(&state.config);
+                    state.set_toast(format!("Saved to {}", self.config_path_display()));
                 }
             }
             SettingId::CloudRepo => {
                 edit_active_location(&mut state.config, |l| l.repo_url = val);
-                state.config.save();
-                state.set_toast("Saved to config.toml");
+                self.save_all(&state.config);
+                state.set_toast(format!("Saved to {}", self.config_path_display()));
             }
             SettingId::CloudBranch => {
                 let branch = if val.is_empty() { "main".into() } else { val };
                 edit_active_location(&mut state.config, |l| l.branch = branch);
-                state.config.save();
-                state.set_toast("Saved to config.toml");
+                self.save_all(&state.config);
+                state.set_toast(format!("Saved to {}", self.config_path_display()));
             }
             SettingId::CloudLocalPath => {
                 edit_active_location(&mut state.config, |l| l.local_path = val);
-                state.config.save();
-                state.set_toast("Saved to config.toml");
+                self.save_all(&state.config);
+                state.set_toast(format!("Saved to {}", self.config_path_display()));
             }
             SettingId::SetupRepo => {
                 state.config.setup_repo_url = val;
-                state.config.save();
-                state.set_toast("Saved to config.toml");
+                self.save_all(&state.config);
+                state.set_toast(format!("Saved to {}", self.config_path_display()));
             }
             SettingId::ClaudeBranch => {
                 if !val.is_empty() {
                     state.config.claude_branch = val;
-                    state.config.save();
-                    state.set_toast("Saved to config.toml");
+                    self.save_all(&state.config);
+                    state.set_toast(format!("Saved to {}", self.config_path_display()));
                 }
             }
             SettingId::GeminiBranch => {
                 if !val.is_empty() {
                     state.config.gemini_branch = val;
-                    state.config.save();
-                    state.set_toast("Saved to config.toml");
+                    self.save_all(&state.config);
+                    state.set_toast(format!("Saved to {}", self.config_path_display()));
                 }
             }
             SettingId::CodexBranch => {
                 if !val.is_empty() {
                     state.config.codex_branch = val;
-                    state.config.save();
-                    state.set_toast("Saved to config.toml");
+                    self.save_all(&state.config);
+                    state.set_toast(format!("Saved to {}", self.config_path_display()));
                 }
             }
             SettingId::MergeBranch => {
                 state.config.setup_merge_branch = val;
-                state.config.save();
-                state.set_toast("Saved to config.toml");
+                self.save_all(&state.config);
+                state.set_toast(format!("Saved to {}", self.config_path_display()));
             }
             _ => {}
         }
@@ -652,39 +842,51 @@ impl SettingsSheet {
     ) {
         let dir: isize = if forward { 1 } else { -1 };
         match id {
-            SettingId::ShowSidebar => state.toggle_sidebar(),
-            SettingId::ShowInspector => state.toggle_inspector(),
+            SettingId::ShowSidebar => {
+                state.toggle_sidebar();
+                self.prefs.show_sidebar = state.config.show_sidebar;
+                self.save_all(&state.config);
+            }
+            SettingId::ShowInspector => {
+                state.toggle_inspector();
+                self.prefs.show_inspector = state.config.show_inspector;
+                self.save_all(&state.config);
+            }
             SettingId::ShowModeTips => {
                 let next = !self.prefs.show_mode_tips;
                 self.prefs.show_mode_tips = next;
                 self.save_prefs(move |p| p.show_mode_tips = next);
+                self.save_meissa(&state.config);
             }
             SettingId::PersistAgentMode => {
                 state.config.persist_agent_mode = !state.config.persist_agent_mode;
-                state.config.save();
+                self.save_all(&state.config);
             }
             SettingId::NotifySystem => {
                 let next = !self.prefs.notify_system;
                 self.prefs.notify_system = next;
                 acrux::orbit::notify::set_system_enabled(next);
                 self.save_prefs(move |p| p.notify_system = next);
+                self.save_meissa(&state.config);
             }
             SettingId::Theme => {
                 let next = state.config.theme_mode.cycle(dir as i32);
                 state.config.theme_mode = next;
                 state.theme = Theme::load(next);
-                state.config.save();
+                self.save_all(&state.config);
             }
             SettingId::PerAgentColors => {
                 let next = !self.prefs.per_agent_colors;
                 self.prefs.per_agent_colors = next;
                 crate::theme::set_per_agent_colors(next);
                 self.save_prefs(move |p| p.per_agent_colors = next);
+                self.save_meissa(&state.config);
             }
             SettingId::ExpandTools => {
                 let next = !self.prefs.expand_tools_by_default;
                 self.prefs.expand_tools_by_default = next;
                 self.save_prefs(move |p| p.expand_tools_by_default = next);
+                self.save_meissa(&state.config);
             }
             SettingId::SubagentVisibility => {
                 let order = [
@@ -696,6 +898,7 @@ impl SettingsSheet {
                 let next = order[(i as isize + dir).rem_euclid(order.len() as isize) as usize];
                 self.prefs.subagent_visibility = next;
                 self.save_prefs(move |p| p.subagent_visibility = next);
+                self.save_meissa(&state.config);
             }
             SettingId::FilesFoldDefault => {
                 let order = [
@@ -708,17 +911,23 @@ impl SettingsSheet {
                 let next = order[(i as isize + dir).rem_euclid(order.len() as isize) as usize];
                 self.prefs.files_fold_default = next;
                 self.save_prefs(move |p| p.files_fold_default = next);
+                self.save_meissa(&state.config);
+            }
+            SettingId::AutoTitle => {
+                state.config.auto_title = !state.config.auto_title;
+                self.save_all(&state.config);
             }
             SettingId::DefaultAgent => {
                 let pos = AGENTS.iter().position(|b| *b == state.config.backend).unwrap_or(0);
                 let next = AGENTS[(pos as isize + dir).rem_euclid(AGENTS.len() as isize) as usize];
                 state.config.backend = next;
-                state.config.save();
+                self.save_all(&state.config);
             }
             SettingId::DefaultEffort => {
                 let cur = if state.config.effort.is_empty() { "Medium" } else { &state.config.effort };
                 let next = cycle_str(cur, &EFFORTS, forward);
                 let _ = state.set_effort(&next);
+                self.save_meissa(&state.config);
             }
             SettingId::ModelEffort => {
                 let m = state.current_model.clone();
@@ -731,6 +940,7 @@ impl SettingsSheet {
                     state.config.set_model_effort(&m, Some(&next));
                     let _ = state.set_effort(&next);
                 }
+                self.save_meissa(&state.config);
             }
             SettingId::StartupMode(kind) => {
                 let modes = modes_for(kind);
@@ -745,7 +955,7 @@ impl SettingsSheet {
                 } else {
                     state.config.startup_modes.remove(key);
                 }
-                state.config.save();
+                self.save_all(&state.config);
             }
             SettingId::DefaultModel(kind) => {
                 let cur = state.config.default_model_for(kind).unwrap_or_default();
@@ -764,30 +974,30 @@ impl SettingsSheet {
                 let next = cycle_str(&cur, &picks, forward);
                 if next.is_empty() {
                     state.config.default_models.remove(kind.short_label());
-                    state.config.save();
                 } else {
-                    state.config.set_default_model(kind, next);
+                    state.config.default_models.insert(kind.short_label().to_string(), next);
                 }
+                self.save_all(&state.config);
             }
             SettingId::Agy5hCap => {
                 step_cap(&mut state.config.agy_5h_cap, 5_000_000, 1_000_000, forward);
-                state.config.save();
+                self.save_all(&state.config);
             }
             SettingId::Agy7dCap => {
                 step_cap(&mut state.config.agy_7d_cap, 25_000_000, 5_000_000, forward);
-                state.config.save();
+                self.save_all(&state.config);
             }
             SettingId::Claude5hCap => {
                 step_cap(&mut state.config.claude_5h_cap, 2_000_000, 1_000_000, forward);
-                state.config.save();
+                self.save_all(&state.config);
             }
             SettingId::Claude7dCap => {
                 step_cap(&mut state.config.claude_7d_cap, 25_000_000, 5_000_000, forward);
-                state.config.save();
+                self.save_all(&state.config);
             }
             SettingId::AutoSyncCloud => {
                 state.config.auto_sync_cloud = !state.config.auto_sync_cloud;
-                state.config.save();
+                self.save_all(&state.config);
             }
             SettingId::CloudLocation => {
                 let locs = state.config.locations();
@@ -797,7 +1007,7 @@ impl SettingsSheet {
                     let next = &locs[(pos as isize + dir).rem_euclid(locs.len() as isize) as usize];
                     let id = next.id.clone();
                     state.config.set_locations(locs, &id);
-                    state.config.save();
+                    self.save_all(&state.config);
                 }
             }
             SettingId::ConfigSyncBase => {
@@ -810,40 +1020,47 @@ impl SettingsSheet {
                     SetupAgent::Gemini => state.config.sync_gemini = true,
                     SetupAgent::Codex => state.config.sync_codex = true,
                 }
-                state.config.save();
+                self.save_all(&state.config);
             }
             SettingId::SyncClaude => {
                 if state.config.setup_base_agent != SetupAgent::Claude {
                     state.config.sync_claude = !state.config.sync_claude;
-                    state.config.save();
+                    self.save_all(&state.config);
                 }
             }
             SettingId::SyncGemini => {
                 if state.config.setup_base_agent != SetupAgent::Gemini {
                     state.config.sync_gemini = !state.config.sync_gemini;
-                    state.config.save();
+                    self.save_all(&state.config);
                 }
             }
             SettingId::SyncCodex => {
                 if state.config.setup_base_agent != SetupAgent::Codex {
                     state.config.sync_codex = !state.config.sync_codex;
-                    state.config.save();
+                    self.save_all(&state.config);
                 }
             }
             SettingId::AutoSyncSetup => {
                 state.config.auto_sync_agent_setup = !state.config.auto_sync_agent_setup;
-                state.config.save();
+                self.save_all(&state.config);
             }
             SettingId::LiteBranches => {
                 state.config.auto_publish_lite_branches = !state.config.auto_publish_lite_branches;
-                state.config.save();
+                self.save_all(&state.config);
             }
             _ => {}
         }
     }
 
-    fn save_prefs(&self, f: impl FnOnce(&mut Prefs)) {
+    fn save_meissa(&self, cfg: &AppConfig) {
         if !self.demo {
+            let snapshot = MeissaConfig::from_shared(cfg, &self.prefs);
+            let _ = snapshot.save(&self.config_path);
+        }
+    }
+
+    fn save_prefs(&self, f: impl FnOnce(&mut Prefs)) {
+        if !self.demo && !self.custom_path {
             let _ = Prefs::update(f);
         }
     }

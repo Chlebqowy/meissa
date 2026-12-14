@@ -65,13 +65,19 @@ pub fn render_error_banner(frame: &mut Frame, area: Rect, state: &AppState) {
     );
 }
 
-pub fn render(frame: &mut Frame, area: Rect, state: &AppState, prefs: &acrux::ui::prefs::Prefs) {
+pub fn render(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    prefs: &acrux::ui::prefs::Prefs,
+    config_path: &str,
+) {
     let themed = crate::theme::of(state);
     let t = &themed;
     let col = centered_column(area, crate::ui::COLUMN);
 
-    if state.items.is_empty() {
-        render_empty_state(frame, col, state);
+    if state.items.is_empty() && state.queued_prompts.is_empty() {
+        render_empty_state(frame, col, state, config_path);
         return;
     }
 
@@ -345,6 +351,45 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, prefs: &acrux::ui
         lines.push(Line::from(""));
     }
 
+    // Queued follow-up messages shown in the conversation stream, matching Acrux desktop.
+    let queued_total = state.queued_prompts.len();
+    for (idx, prompt) in state.queued_prompts.iter().enumerate() {
+        let bar_col = if prompt.steered { t.info } else { t.warning };
+        let badge = if prompt.steered {
+            "Queued · steering".to_string()
+        } else if queued_total > 1 {
+            format!("Queued {}/{queued_total}", idx + 1)
+        } else {
+            "Queued".to_string()
+        };
+        let mut hdr = vec![
+            Span::styled("▌ ", Style::default().fg(bar_col)),
+            Span::styled(
+                "You",
+                Style::default().fg(bar_col).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  ·  ", Style::default().fg(t.border_strong)),
+            Span::styled(
+                badge,
+                Style::default().fg(bar_col).add_modifier(Modifier::BOLD),
+            ),
+        ];
+        if !prompt.steered {
+            hdr.push(Span::styled(
+                "  (sends when turn finishes)",
+                Style::default().fg(t.text_muted),
+            ));
+        }
+        lines.push(Line::from(hdr));
+        for wrapped in wrap_plain(&prompt.text, width.saturating_sub(4)) {
+            lines.push(Line::from(vec![
+                Span::styled("▌ ", Style::default().fg(bar_col)),
+                Span::styled(wrapped, Style::default().fg(t.text)),
+            ]));
+        }
+        lines.push(Line::from(""));
+    }
+
     let total_lines = lines.len() as u16;
     let visible_h = col.height;
     let max_scroll = total_lines.saturating_sub(visible_h);
@@ -360,13 +405,13 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, prefs: &acrux::ui
     frame.render_widget(para, col);
 }
 
-fn render_empty_state(frame: &mut Frame, area: Rect, state: &AppState) {
+fn render_empty_state(frame: &mut Frame, area: Rect, state: &AppState, config_path: &str) {
     let themed = crate::theme::of(state);
     let t = &themed;
     // Meissa's icon (sixel / kitty / iTerm2, half blocks elsewhere) above the agent's name.
     let icon_rows: u16 = if area.height >= 26 && area.width >= 44 { 8 } else if area.height >= 18 { 5 } else { 0 };
     let gap = if icon_rows > 0 { 1 } else { 0 };
-    let body_h = 4 + icon_rows + gap;
+    let body_h = 6 + icon_rows + gap;
     let top_pad = area.height.saturating_sub(body_h) / 2;
     frame.render_widget(Block::default().style(Style::default().bg(t.bg)), area);
     if icon_rows > 0 {
@@ -394,7 +439,19 @@ fn render_empty_state(frame: &mut Frame, area: Rect, state: &AppState) {
         Span::styled("Ctrl+G", Style::default().fg(t.accent_strong).add_modifier(Modifier::BOLD)),
         Span::styled(" engine   ", Style::default().fg(t.text_muted)),
         Span::styled("Ctrl+T", Style::default().fg(t.accent_strong).add_modifier(Modifier::BOLD)),
-        Span::styled(" theme", Style::default().fg(t.text_muted)),
+        Span::styled(" theme   ", Style::default().fg(t.text_muted)),
+        Span::styled("Ctrl+,", Style::default().fg(t.accent_strong).add_modifier(Modifier::BOLD)),
+        Span::styled(" settings", Style::default().fg(t.text_muted)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("Config  ", Style::default().fg(t.text_muted)),
+        Span::styled(
+            truncate_ellipsis(config_path, area.width.saturating_sub(32) as usize),
+            Style::default().fg(t.text_secondary),
+        ),
+        Span::styled("  ·  ", Style::default().fg(t.border_strong)),
+        Span::styled("/config-help", Style::default().fg(t.accent_strong)),
+        Span::styled(" all values", Style::default().fg(t.text_muted)),
     ]));
 
     let skip = (top_pad + icon_rows + gap).min(area.height);
@@ -541,4 +598,45 @@ pub fn render_out_of_tokens_banner(frame: &mut Frame, area: Rect, state: &AppSta
     ];
 
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acrux::orbit::config::AppConfig;
+    use acrux::orbit::state::QueuedPrompt;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    #[test]
+    fn queued_prompts_render_in_stream_even_before_first_item() {
+        let mut state = AppState::new("workspace".into(), AppConfig::default());
+        state.turn_active = true;
+        state.queued_prompts.push(QueuedPrompt {
+            id: "q-1".into(),
+            text: "Run cargo test after this".into(),
+            steered: false,
+        });
+        state.queued_prompts.push(QueuedPrompt {
+            id: "q-2".into(),
+            text: "Then update docs".into(),
+            steered: false,
+        });
+
+        let mut terminal = Terminal::new(TestBackend::new(90, 20)).unwrap();
+        let prefs = acrux::ui::prefs::Prefs::default();
+        terminal
+            .draw(|frame| render(frame, frame.area(), &state, &prefs, "meissa.toml"))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let rendered: String = (0..20)
+            .map(|y| (0..90).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(rendered.contains("Queued 1/2"), "missing first queue badge:\n{rendered}");
+        assert!(rendered.contains("Run cargo test after this"), "missing first queued prompt:\n{rendered}");
+        assert!(rendered.contains("Queued 2/2"), "missing second queue badge:\n{rendered}");
+        assert!(rendered.contains("Then update docs"), "missing second queued prompt:\n{rendered}");
+    }
 }

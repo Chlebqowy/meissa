@@ -57,8 +57,15 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
                 "Alt+Enter sends {unseen} unseen message{}",
                 if unseen == 1 { "" } else { "s" }
             )
+        } else if !state.queued_prompts.is_empty() {
+            let n = state.queued_prompts.len();
+            if state.turn_active {
+                format!("{n} queued  ·  type to queue another · Esc to cancel")
+            } else {
+                format!("{n} queued  ·  waiting to send…")
+            }
         } else if state.turn_active {
-            "Working…  Esc to cancel".to_string()
+            "Working…  type to queue next · Esc to cancel".to_string()
         } else {
             format!("Message {}…", state.backend.label())
         };

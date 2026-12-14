@@ -2,19 +2,35 @@
 //! (`App::view`): UI changes edit it directly, everything the engine does becomes a [`Cmd`].
 //! Dropped from Deck: tiled panes and the raw protocol log. The Links sheet's keys are in `links`.
 
+use acrux::orbit::acp::SessionSummary;
 use acrux::orbit::backend::BackendKind;
 use acrux::orbit::core::Cmd;
 use acrux::orbit::state::{AppState, FocusPane, PickerKind, SidebarSection};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 
 use crate::clipboard::{clipboard_get, clipboard_set};
 use crate::links::{Links, Page};
 use crate::mode::Mode;
+use crate::sessions::{ActiveSession, InspectorNav, InspectorSection};
 use crate::settings::{Action as SettingsAction, Page as SettingsPage, SettingsSheet};
 
 /// What a key asks for beyond editing the view.
 pub enum Effect {
     Cmd(Cmd),
+    /// Start a new session, parking any running/draft session in the background.
+    NewSession,
+    /// Open or switch to a listed session, parking any running/draft session in the background.
+    OpenSession(SessionSummary),
+    /// Resume a session by explicit ID (`/resume <id>`), parking active work if needed.
+    ResumeId(String),
+    /// Continue the latest session (`/continue`), parking active work if needed.
+    ContinueSession,
+    /// Switch to an already-open active or parked session by its stable slot ID.
+    SelectSession(u64),
+    /// Close an active or parked session by its stable slot ID.
+    CloseSession(u64),
+    /// Cycle through live sessions (`-1` previous, `+1` next).
+    CycleSession(isize),
     /// Agent Setup: run the install (`false`) or sign-in (`true`) of an agent in the terminal.
     Setup(BackendKind, bool),
     /// Inspector `r`: force-refresh usage limits.
@@ -26,6 +42,8 @@ pub struct Keys<'a> {
     pub codex_models: &'a [acrux::orbit::acp::ModelOption],
     pub links: &'a mut Links,
     pub settings: &'a mut SettingsSheet,
+    pub active_sessions: &'a [ActiveSession],
+    pub inspector_nav: &'a mut InspectorNav,
     pub out: Vec<Effect>,
 }
 
@@ -61,6 +79,24 @@ impl Keys<'_> {
         self.s.show_setup = false;
         self.s.show_keybinds = false;
         self.s.show_settings = false;
+    }
+
+    fn halt_turn(&mut self) {
+        let composer_empty = self.s.input_lines.iter().all(|l| l.trim().is_empty());
+        if !self.s.queued_prompts.is_empty() && composer_empty {
+            let restored: Vec<String> = self
+                .s
+                .queued_prompts
+                .iter()
+                .flat_map(|q| q.text.lines().map(str::to_owned))
+                .collect();
+            if !restored.is_empty() {
+                self.s.cursor_row = restored.len() - 1;
+                self.s.cursor_col = restored[self.s.cursor_row].chars().count();
+                self.s.input_lines = restored;
+            }
+        }
+        self.cmd(Cmd::Halt);
     }
 
     fn answer(&mut self, kinds: &[&'static str]) {
@@ -181,7 +217,7 @@ impl Keys<'_> {
 
         if alt {
             match key.code {
-                KeyCode::Char('x') | KeyCode::Char('X') => return self.cmd(Cmd::Halt),
+                KeyCode::Char('x') | KeyCode::Char('X') => return self.halt_turn(),
                 KeyCode::Char('z') | KeyCode::Char('Z') => return self.cmd(Cmd::Palette("toggle_pause".into())),
                 KeyCode::Enter => return self.cmd(Cmd::ResendUnseen),
                 KeyCode::Char('1') => return self.switch_agent(BackendKind::Agy),
@@ -189,6 +225,8 @@ impl Keys<'_> {
                 KeyCode::Char('3') => return self.switch_agent(BackendKind::Codex),
                 KeyCode::Char('4') => return self.switch_agent(BackendKind::Local),
                 KeyCode::Char('9') => return self.switch_agent(BackendKind::Kimi),
+                KeyCode::Char('[') => return self.out.push(Effect::CycleSession(-1)),
+                KeyCode::Char(']') => return self.out.push(Effect::CycleSession(1)),
                 KeyCode::Char('s') | KeyCode::Char('S') => return self.slash("/cloud save"),
                 KeyCode::Char('t') | KeyCode::Char('T') => return self.slash("/cloud status"),
                 KeyCode::Char('i') | KeyCode::Char('I') => return self.slash("/cloud init"),
@@ -244,7 +282,7 @@ impl Keys<'_> {
         // Escape: stop the turn, leave Composer into Conversation mode, or return to Composer.
         if key.code == KeyCode::Esc {
             if self.s.turn_active {
-                self.cmd(Cmd::Halt);
+                self.halt_turn();
             } else if Mode::of(self.s) == Mode::Composer {
                 Mode::Conversation.enter(self.s);
             } else {
@@ -253,9 +291,10 @@ impl Keys<'_> {
             return;
         }
 
-        // Permission answers while the draft is empty.
+        // Permission answers in Conversation mode, or in Composer while the draft is empty.
         let composer_empty = self.s.input_lines.len() == 1 && self.s.input_lines[0].is_empty();
-        if self.s.pending_permission.is_some() && !ctrl && composer_empty {
+        let in_conversation = Mode::of(self.s) == Mode::Conversation;
+        if self.s.pending_permission.is_some() && !ctrl && (in_conversation || composer_empty) {
             match key.code {
                 KeyCode::Char('y') => return self.answer(&["allow_once", "allow_always"]),
                 KeyCode::Char('a') => return self.answer(&["allow_always", "allow_once"]),
@@ -264,11 +303,15 @@ impl Keys<'_> {
             }
         }
 
-        // Tab completes a slash command in Composer, moves sections in Sidebar mode, else cycles focus.
+        // Tab completes a slash command in Composer, moves sections in Sidebar/Inspector mode, else cycles focus.
         if key.code == KeyCode::Tab || key.code == KeyCode::BackTab {
             if Mode::of(self.s) == Mode::Sidebar {
                 let forward = key.code == KeyCode::Tab;
                 self.sidebar_section_step(forward);
+                return;
+            }
+            if Mode::of(self.s) == Mode::Inspector {
+                self.inspector_nav.toggle_section();
                 return;
             }
             let s = &mut self.s;
@@ -292,17 +335,59 @@ impl Keys<'_> {
             let at = order.iter().position(|f| *f == s.focus).unwrap_or(0);
             let step = if key.code == KeyCode::BackTab { order.len() - 1 } else { 1 };
             s.focus = order[(at + step) % order.len()];
+            if s.focus == FocusPane::Inspector {
+                self.inspector_nav.enter(self.active_sessions, s.tools.len());
+            }
             return;
         }
 
         match key.code {
             KeyCode::PageUp => {
-                self.s.stream_auto_follow = false;
-                self.s.stream_scroll = self.s.stream_scroll.saturating_sub(8);
+                match Mode::of(self.s) {
+                    Mode::Sidebar => {
+                        self.s.sidebar_index = self.s.sidebar_index.saturating_sub(8);
+                    }
+                    Mode::Inspector => match self.inspector_nav.section {
+                        InspectorSection::Sessions => {
+                            self.inspector_nav.session_index = self.inspector_nav.session_index.saturating_sub(6);
+                        }
+                        InspectorSection::Tools => {
+                            self.s.inspector_tool_index = self.s.inspector_tool_index.saturating_sub(6);
+                        }
+                    },
+                    Mode::Composer if !self.s.matching_slash_commands().is_empty() => {
+                        self.s.autocomplete_idx = self.s.autocomplete_idx.saturating_sub(6);
+                    }
+                    _ => {
+                        self.s.stream_auto_follow = false;
+                        self.s.stream_scroll = self.s.stream_scroll.saturating_sub(8);
+                    }
+                }
                 return;
             }
             KeyCode::PageDown => {
-                self.s.stream_scroll = self.s.stream_scroll.saturating_add(8);
+                match Mode::of(self.s) {
+                    Mode::Sidebar => {
+                        self.s.sidebar_index = self.s.sidebar_index.saturating_add(8).min(sidebar_max(self.s));
+                    }
+                    Mode::Inspector => match self.inspector_nav.section {
+                        InspectorSection::Sessions => {
+                            let max = self.active_sessions.len().saturating_sub(1);
+                            self.inspector_nav.session_index = self.inspector_nav.session_index.saturating_add(6).min(max);
+                        }
+                        InspectorSection::Tools => {
+                            let max = self.s.tools.len().saturating_sub(1);
+                            self.s.inspector_tool_index = self.s.inspector_tool_index.saturating_add(6).min(max);
+                        }
+                    },
+                    Mode::Composer if !self.s.matching_slash_commands().is_empty() => {
+                        let max = self.s.matching_slash_commands().len().saturating_sub(1);
+                        self.s.autocomplete_idx = self.s.autocomplete_idx.saturating_add(6).min(max);
+                    }
+                    _ => {
+                        self.s.stream_scroll = self.s.stream_scroll.saturating_add(8);
+                    }
+                }
                 return;
             }
             _ => {}
@@ -320,6 +405,47 @@ impl Keys<'_> {
     /// Ctrl shortcuts; `true` when the key was used.
     fn ctrl_key(&mut self, code: KeyCode, shift: bool) -> bool {
         let composer = self.s.focus == FocusPane::Composer;
+        let mode = Mode::of(self.s);
+        // Acrux parity: Ctrl+arrows (and Ctrl+H/J/K) navigate sections/rows in Sidebar & Inspector modes.
+        // Ctrl+L is reserved globally to return to Composer mode.
+        if !shift && mode == Mode::Sidebar {
+            match code {
+                KeyCode::Left | KeyCode::Char('h') => {
+                    self.sidebar_section_step(false);
+                    return true;
+                }
+                KeyCode::Right => {
+                    self.sidebar_section_step(true);
+                    return true;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.s.sidebar_index = self.s.sidebar_index.saturating_sub(1);
+                    return true;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.s.sidebar_index = self.s.sidebar_index.saturating_add(1).min(sidebar_max(self.s));
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if !shift && mode == Mode::Inspector {
+            match code {
+                KeyCode::Left | KeyCode::Right | KeyCode::Char('h') => {
+                    self.inspector_nav.toggle_section();
+                    return true;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.inspector_key(KeyCode::Up);
+                    return true;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.inspector_key(KeyCode::Down);
+                    return true;
+                }
+                _ => {}
+            }
+        }
         match code {
             KeyCode::Enter => self.cmd(Cmd::ResendUnseen),
             KeyCode::Char('q') | KeyCode::Char('Q') => self.s.should_quit = true,
@@ -382,7 +508,11 @@ impl Keys<'_> {
                 self.close_modals();
                 Mode::Conversation.enter(self.s);
             }
-            KeyCode::Char('B') | KeyCode::Char('b') if shift => self.s.toggle_sidebar(),
+            KeyCode::Char('B') | KeyCode::Char('b') if shift => {
+                self.s.toggle_sidebar();
+                self.settings.prefs.show_sidebar = self.s.config.show_sidebar;
+                self.settings.save_all(&self.s.config);
+            }
             KeyCode::Char('b') => {
                 self.close_modals();
                 if Mode::of(self.s) == Mode::Sidebar {
@@ -391,17 +521,22 @@ impl Keys<'_> {
                     Mode::Sidebar.enter(self.s);
                 }
             }
-            KeyCode::Char('I') | KeyCode::Char('i') if shift => self.s.toggle_inspector(),
+            KeyCode::Char('I') | KeyCode::Char('i') if shift => {
+                self.s.toggle_inspector();
+                self.settings.prefs.show_inspector = self.s.config.show_inspector;
+                self.settings.save_all(&self.s.config);
+            }
             KeyCode::Char('i') => {
                 self.close_modals();
                 if Mode::of(self.s) == Mode::Inspector {
                     Mode::Composer.enter(self.s);
                 } else {
                     Mode::Inspector.enter(self.s);
+                    self.inspector_nav.enter(self.active_sessions, self.s.tools.len());
                 }
             }
             KeyCode::Char('.') => self.fold_current(),
-            KeyCode::Char('n') => self.slash("/new"),
+            KeyCode::Char('n') => self.out.push(Effect::NewSession),
             KeyCode::Char('G') | KeyCode::Char('g') if shift => self.slash("/sync"),
             KeyCode::Char('O') | KeyCode::Char('o') if shift => self.open_picker(PickerKind::Workspace),
             KeyCode::Char('R') | KeyCode::Char('r') if shift => self.copy_remote_url(),
@@ -410,9 +545,12 @@ impl Keys<'_> {
                 let prev = self.s.config.theme_mode.cycle(-1);
                 self.s.config.theme_mode = prev;
                 self.s.theme = acrux::orbit::theme::Theme::load(prev);
-                self.s.config.save();
+                self.settings.save_all(&self.s.config);
             }
-            KeyCode::Char('t') => self.s.toggle_theme(),
+            KeyCode::Char('t') => {
+                self.s.toggle_theme();
+                self.settings.save_all(&self.s.config);
+            }
             KeyCode::Char(',') => {
                 let open = !self.s.show_settings;
                 self.close_modals();
@@ -521,8 +659,24 @@ impl Keys<'_> {
                 if let Some(m) = Mode::from_slash(cmd) {
                     self.close_modals();
                     m.enter(self.s);
+                    if m == Mode::Inspector {
+                        self.inspector_nav.enter(self.active_sessions, self.s.tools.len());
+                    }
                 }
             }
+            (Some("/new"), None) => self.out.push(Effect::NewSession),
+            (Some("/continue"), None) => self.out.push(Effect::ContinueSession),
+            (Some("/resume"), None) => self.open_picker(PickerKind::Session),
+            (Some("/resume"), Some(id)) => self.out.push(Effect::ResumeId(id.to_string())),
+            (Some("/config-help" | "/config-values" | "/meissa-config"), _) => {
+                self.close_modals();
+                self.s.show_settings = true;
+                self.settings.open(Some(SettingsPage::Config));
+            }
+            (Some("/reload-config"), None) => match self.settings.reload_from_disk(self.s) {
+                Ok(msg) => self.s.set_toast(msg),
+                Err(err) => self.s.set_toast(err),
+            },
             (Some("/settings" | "/config"), arg) => {
                 self.close_modals();
                 self.s.show_settings = true;
@@ -560,10 +714,12 @@ impl Keys<'_> {
                     self.s.inspector_tool_index += 1;
                 }
             }
-            KeyCode::Char('o') | KeyCode::Enter | KeyCode::Char(' ') => {
+            KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l' | 'o') | KeyCode::Enter | KeyCode::Char(' ') => {
                 if let Some(t) = self.s.tools.get(self.s.inspector_tool_index) {
                     let id = t.id.clone();
                     self.cmd(Cmd::ToggleTool(id));
+                } else if let Some(i) = last_thought(self.s) {
+                    self.cmd(Cmd::ToggleThought(i));
                 }
             }
             KeyCode::Char('t') => {
@@ -585,20 +741,55 @@ impl Keys<'_> {
 
     fn inspector_key(&mut self, code: KeyCode) {
         match code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.s.inspector_tool_index = self.s.inspector_tool_index.saturating_sub(1);
+            KeyCode::Char('1') => {
+                self.inspector_nav.section = InspectorSection::Sessions;
+                self.inspector_nav.clamp(self.active_sessions.len());
             }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if self.s.inspector_tool_index + 1 < self.s.tools.len() {
-                    self.s.inspector_tool_index += 1;
+            KeyCode::Char('2') => {
+                self.inspector_nav.section = InspectorSection::Tools;
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l') => {
+                self.inspector_nav.toggle_section();
+            }
+            KeyCode::Up | KeyCode::Char('k') => match self.inspector_nav.section {
+                InspectorSection::Sessions => {
+                    self.inspector_nav.session_index = self.inspector_nav.session_index.saturating_sub(1);
+                }
+                InspectorSection::Tools => {
+                    self.s.inspector_tool_index = self.s.inspector_tool_index.saturating_sub(1);
+                }
+            },
+            KeyCode::Down | KeyCode::Char('j') => match self.inspector_nav.section {
+                InspectorSection::Sessions => {
+                    if self.inspector_nav.session_index + 1 < self.active_sessions.len() {
+                        self.inspector_nav.session_index += 1;
+                    }
+                }
+                InspectorSection::Tools => {
+                    if self.s.inspector_tool_index + 1 < self.s.tools.len() {
+                        self.s.inspector_tool_index += 1;
+                    }
+                }
+            },
+            KeyCode::Enter | KeyCode::Char(' ') => match self.inspector_nav.section {
+                InspectorSection::Sessions => {
+                    if let Some(sess) = self.active_sessions.get(self.inspector_nav.session_index) {
+                        self.out.push(Effect::SelectSession(sess.id));
+                    }
+                }
+                InspectorSection::Tools => {
+                    if let Some(t) = self.s.tools.get(self.s.inspector_tool_index) {
+                        let id = t.id.clone();
+                        self.cmd(Cmd::ToggleTool(id));
+                    }
+                }
+            },
+            KeyCode::Char('x') | KeyCode::Delete if self.inspector_nav.section == InspectorSection::Sessions => {
+                if let Some(sess) = self.active_sessions.get(self.inspector_nav.session_index) {
+                    self.out.push(Effect::CloseSession(sess.id));
                 }
             }
-            KeyCode::Enter | KeyCode::Char(' ') => {
-                if let Some(t) = self.s.tools.get(self.s.inspector_tool_index) {
-                    let id = t.id.clone();
-                    self.cmd(Cmd::ToggleTool(id));
-                }
-            }
+            KeyCode::Char('n') => self.out.push(Effect::NewSession),
             KeyCode::Char('r') => {
                 self.s.set_toast("Refreshing usage…");
                 self.out.push(Effect::RefreshUsage);
@@ -629,17 +820,25 @@ impl Keys<'_> {
             KeyCode::Down | KeyCode::Char('j') => {
                 self.s.sidebar_index = self.s.sidebar_index.saturating_add(1).min(sidebar_max(self.s));
             }
+            KeyCode::Home | KeyCode::Char('g') => self.s.sidebar_index = 0,
+            KeyCode::End | KeyCode::Char('G') => self.s.sidebar_index = sidebar_max(self.s),
             KeyCode::Left | KeyCode::Char('h') => self.sidebar_section_step(false),
             KeyCode::Right | KeyCode::Char('l') => self.sidebar_section_step(true),
-            KeyCode::Char('n') => self.slash("/new"),
+            KeyCode::Char('n') => self.out.push(Effect::NewSession),
             KeyCode::Char('s') => self.slash("/sync"),
             KeyCode::Char('c') => self.slash("/cloud save"),
             KeyCode::Char('i') => Mode::Composer.enter(self.s),
+            // Sessions open through multi-session management (parking running work instead of blocking).
+            KeyCode::Enter if self.s.sidebar_section == S::Sessions => {
+                if let Some(sess) = self.s.sessions.get(self.s.sidebar_index).cloned() {
+                    self.out.push(Effect::OpenSession(sess));
+                }
+            }
             // Meissa's command list is filtered (`App::refresh`), so run commands by name.
             KeyCode::Enter if self.s.sidebar_section == S::Commands => {
                 if let Some(c) = self.s.slash_commands.get(self.s.sidebar_index) {
                     let line = format!("/{}", c.name);
-                    self.slash(&line);
+                    self.submit(line);
                 }
             }
             KeyCode::Enter => {
@@ -685,6 +884,21 @@ impl Keys<'_> {
                 self.s.show_settings = true;
                 self.settings.open(None);
             }
+            "open_config_ref" => {
+                self.s.show_settings = true;
+                self.settings.open(Some(SettingsPage::Config));
+            }
+            "reload_config" => match self.settings.reload_from_disk(self.s) {
+                Ok(msg) => self.s.set_toast(msg),
+                Err(err) => self.s.set_toast(err),
+            },
+            "mode_composer" => Mode::Composer.enter(self.s),
+            "mode_conversation" => Mode::Conversation.enter(self.s),
+            "mode_sidebar" => Mode::Sidebar.enter(self.s),
+            "mode_inspector" => {
+                Mode::Inspector.enter(self.s);
+                self.inspector_nav.enter(self.active_sessions, self.s.tools.len());
+            }
             "show_keybinds" => {
                 self.s.show_keybinds = true;
                 self.s.keybinds_scroll = 0;
@@ -705,16 +919,27 @@ impl Keys<'_> {
                 }
                 self.cmd(Cmd::Palette(id.to_string()));
             }
-            "toggle_theme" => self.s.toggle_theme(),
-            "toggle_sidebar" => self.s.toggle_sidebar(),
-            "toggle_inspector" => self.s.toggle_inspector(),
+            "toggle_theme" => {
+                self.s.toggle_theme();
+                self.settings.save_all(&self.s.config);
+            }
+            "toggle_sidebar" => {
+                self.s.toggle_sidebar();
+                self.settings.prefs.show_sidebar = self.s.config.show_sidebar;
+                self.settings.save_all(&self.s.config);
+            }
+            "toggle_inspector" => {
+                self.s.toggle_inspector();
+                self.settings.prefs.show_inspector = self.s.config.show_inspector;
+                self.settings.save_all(&self.s.config);
+            }
             "toggle_thought" => {
                 if let Some(i) = last_thought(self.s) {
                     self.cmd(Cmd::ToggleThought(i));
                 }
             }
             "quit" => self.s.should_quit = true,
-            "new_session" => self.slash("/new"),
+            "new_session" => self.out.push(Effect::NewSession),
             other => self.cmd(Cmd::Palette(other.to_string())),
         }
     }
@@ -773,7 +998,13 @@ impl Keys<'_> {
                 if let Some(opt) = chosen {
                     s.active_picker = None;
                     s.stream_auto_follow = true;
-                    self.cmd(Cmd::Pick(kind, opt));
+                    if kind == PickerKind::Session
+                        && let Some(session) = s.sessions.iter().find(|row| row.key() == opt.id).cloned()
+                    {
+                        self.out.push(Effect::OpenSession(session));
+                    } else {
+                        self.cmd(Cmd::Pick(kind, opt));
+                    }
                 } else if kind == PickerKind::Workspace
                     && let Some(missing) = crate::workspace::missing_local_path(s)
                 {
@@ -831,8 +1062,8 @@ impl Keys<'_> {
         }
     }
 
-    pub fn mouse(&mut self, kind: MouseEventKind) {
-        let up = match kind {
+    pub fn mouse(&mut self, mouse: MouseEvent, term_width: u16) {
+        let up = match mouse.kind {
             MouseEventKind::ScrollUp => true,
             MouseEventKind::ScrollDown => false,
             _ => return,
@@ -841,29 +1072,51 @@ impl Keys<'_> {
             return;
         }
         let s = &mut *self.s;
-        let step = |i: &mut usize, len: usize| {
-            if up {
-                *i = i.saturating_sub(1);
-            } else if *i + 1 < len {
-                *i += 1;
+        let step_by = |i: &mut usize, len: usize, n: usize| {
+            if len == 0 {
+                *i = 0;
+            } else if up {
+                *i = i.saturating_sub(n);
+            } else {
+                *i = i.saturating_add(n).min(len - 1);
             }
         };
+        let over_sidebar = s.show_sidebar && term_width >= 92 && mouse.column < 26;
+        let over_inspector = s.show_inspector && term_width >= 122 && mouse.column >= term_width.saturating_sub(34);
         if s.show_settings {
             self.settings.scroll(up, s);
         } else if s.show_keybinds {
             s.keybinds_scroll = if up { s.keybinds_scroll.saturating_sub(2) } else { s.keybinds_scroll.saturating_add(2) };
         } else if s.active_picker.is_some() {
             let len = picker_options(s).len();
-            step(&mut s.picker_idx, len);
+            step_by(&mut s.picker_idx, len, 1);
         } else if s.show_palette {
             let len = palette_items(s).len();
-            step(&mut s.palette_idx, len);
+            step_by(&mut s.palette_idx, len, 1);
+        } else if over_sidebar {
+            if s.focus != FocusPane::Sidebar && s.sidebar_section != SidebarSection::Commands {
+                s.sidebar_section = SidebarSection::Commands;
+                s.sidebar_index = 0;
+            }
+            let len = sidebar_max(s) + 1;
+            let delta = if s.sidebar_section == SidebarSection::Commands { 3 } else { 1 };
+            step_by(&mut s.sidebar_index, len, delta);
+        } else if over_inspector {
+            match self.inspector_nav.section {
+                InspectorSection::Sessions => step_by(&mut self.inspector_nav.session_index, self.active_sessions.len(), 1),
+                InspectorSection::Tools => step_by(&mut s.inspector_tool_index, s.tools.len(), 1),
+            }
         } else if s.focus == FocusPane::Composer && !s.matching_slash_commands().is_empty() {
             let len = s.matching_slash_commands().len();
-            step(&mut s.autocomplete_idx, len);
+            step_by(&mut s.autocomplete_idx, len, 1);
         } else if s.focus == FocusPane::Sidebar {
             let len = sidebar_max(s) + 1;
-            step(&mut s.sidebar_index, len);
+            step_by(&mut s.sidebar_index, len, 1);
+        } else if s.focus == FocusPane::Inspector {
+            match self.inspector_nav.section {
+                InspectorSection::Sessions => step_by(&mut self.inspector_nav.session_index, self.active_sessions.len(), 1),
+                InspectorSection::Tools => step_by(&mut s.inspector_tool_index, s.tools.len(), 1),
+            }
         } else if up {
             s.stream_auto_follow = false;
             s.stream_scroll = s.stream_scroll.saturating_sub(3);
@@ -882,17 +1135,67 @@ pub fn picker_options(s: &AppState) -> Vec<acrux::orbit::state::PickerOption> {
     }
 }
 
-/// The palette without Deck's tiled-pane and raw-log entries (Meissa has neither).
+/// The palette without Deck's tiled-pane and raw-log entries (Meissa has neither),
+/// plus Meissa's four mode-switching and config-file commands.
 pub fn palette_items(s: &AppState) -> Vec<acrux::orbit::state::CommandPaletteItem> {
+    use acrux::orbit::state::CommandPaletteItem;
     let mut items = s.palette_items();
     items.retain(|i| !matches!(i.id, "toggle_split" | "switch_tile" | "toggle_log"));
+    let extra = [
+        CommandPaletteItem {
+            id: "open_config_ref",
+            label: "Config file & all available values (meissa.toml)".to_owned(),
+            shortcut: "/config-help".to_owned(),
+            category: "Config",
+        },
+        CommandPaletteItem {
+            id: "reload_config",
+            label: "Reload meissa.toml from disk".to_owned(),
+            shortcut: "/reload-config".to_owned(),
+            category: "Config",
+        },
+        CommandPaletteItem {
+            id: "mode_composer",
+            label: "Switch to Composer mode".to_owned(),
+            shortcut: "Ctrl+L".to_owned(),
+            category: "Modes",
+        },
+        CommandPaletteItem {
+            id: "mode_conversation",
+            label: "Switch to Conversation mode".to_owned(),
+            shortcut: "Ctrl+Shift+M".to_owned(),
+            category: "Modes",
+        },
+        CommandPaletteItem {
+            id: "mode_sidebar",
+            label: "Switch to Sidebar mode".to_owned(),
+            shortcut: "Ctrl+B".to_owned(),
+            category: "Modes",
+        },
+        CommandPaletteItem {
+            id: "mode_inspector",
+            label: "Switch to Inspector mode".to_owned(),
+            shortcut: "Ctrl+I".to_owned(),
+            category: "Modes",
+        },
+    ];
+    let q = s.palette_query.trim().to_ascii_lowercase();
+    for item in extra {
+        if q.is_empty()
+            || item.label.to_ascii_lowercase().contains(&q)
+            || item.shortcut.to_ascii_lowercase().contains(&q)
+            || item.category.to_ascii_lowercase().contains(&q)
+        {
+            items.push(item);
+        }
+    }
     items
 }
 
 fn sidebar_max(s: &AppState) -> usize {
     match s.sidebar_section {
         SidebarSection::Workspaces => s.workspaces.len().min(4).saturating_sub(1),
-        SidebarSection::Sessions => s.sessions.len().min(4).saturating_sub(1),
+        SidebarSection::Sessions => s.sessions.len().saturating_sub(1),
         SidebarSection::Commands => s.slash_commands.len().saturating_sub(1),
         SidebarSection::Backend | SidebarSection::Models | SidebarSection::Modes => 0,
     }
@@ -915,6 +1218,28 @@ mod tests {
     }
 
     #[test]
+    fn slash_opens_the_full_scrolling_popup() {
+        let mut s = AppState::new(".".into(), AppConfig::default());
+        let mut links = Links::new(true);
+        let mut settings = SettingsSheet::new(true);
+        let mut inspector_nav = InspectorNav::default();
+        let mut k = Keys {
+            s: &mut s,
+            codex_models: &[],
+            links: &mut links,
+            settings: &mut settings,
+            active_sessions: &[],
+            inspector_nav: &mut inspector_nav,
+            out: Vec::new(),
+        };
+        k.key(press(KeyCode::Char('/'), KeyModifiers::NONE));
+        assert_eq!(k.s.input_text(), "/");
+        assert_eq!(k.s.matching_slash_commands().len(), k.s.slash_commands.len());
+        k.key(press(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(k.s.autocomplete_idx, 1);
+    }
+
+    #[test]
     fn workspace_picker_accepts_typed_path_and_keeps_open_when_missing() {
         let root = std::env::temp_dir().join(format!(
             "meissa-keys-ws-{}",
@@ -931,8 +1256,17 @@ mod tests {
         let mut links = Links::new(true);
         let mut settings = SettingsSheet::new(true);
 
+        let mut inspector_nav = InspectorNav::default();
         {
-            let mut k = Keys { s: &mut s, codex_models: &[], links: &mut links, settings: &mut settings, out: Vec::new() };
+            let mut k = Keys {
+                s: &mut s,
+                codex_models: &[],
+                links: &mut links,
+                settings: &mut settings,
+                active_sessions: &[],
+                inspector_nav: &mut inspector_nav,
+                out: Vec::new(),
+            };
             k.key(press(KeyCode::Char('d'), KeyModifiers::CONTROL));
             assert_eq!(k.s.active_picker, Some(PickerKind::Workspace));
 
@@ -970,5 +1304,311 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multi_session_keys_route_new_open_cycle_and_inspector_actions() {
+        let mut s = AppState::new("workspace".into(), AppConfig::default());
+        for i in 0..7 {
+            s.sessions.push(SessionSummary {
+                id: format!("sess-{i}"),
+                title: format!("Session {i}"),
+                cwd: "workspace".into(),
+                updated_at: String::new(),
+                updated_ms: i as i64,
+                backend: BackendKind::Claude,
+            });
+        }
+        let active_sessions = vec![
+            ActiveSession {
+                id: 1,
+                session_id: Some("sess-0".into()),
+                title: "Session 0".into(),
+                backend: BackendKind::Claude,
+                active: true,
+                status: crate::sessions::SessionStatus::Working,
+            },
+            ActiveSession {
+                id: 2,
+                session_id: Some("sess-1".into()),
+                title: "Session 1".into(),
+                backend: BackendKind::Codex,
+                active: false,
+                status: crate::sessions::SessionStatus::Idle,
+            },
+        ];
+        let mut links = Links::new(true);
+        let mut settings = SettingsSheet::new(true);
+        let mut nav = InspectorNav::default();
+
+        // Ctrl+N emits NewSession, Alt+] / Alt+[ emit CycleSession.
+        {
+            let mut k = Keys {
+                s: &mut s,
+                codex_models: &[],
+                links: &mut links,
+                settings: &mut settings,
+                active_sessions: &active_sessions,
+                inspector_nav: &mut nav,
+                out: Vec::new(),
+            };
+            k.key(press(KeyCode::Char('n'), KeyModifiers::CONTROL));
+            k.key(press(KeyCode::Char(']'), KeyModifiers::ALT));
+            k.key(press(KeyCode::Char('['), KeyModifiers::ALT));
+            assert!(matches!(
+                k.out.as_slice(),
+                [Effect::NewSession, Effect::CycleSession(1), Effect::CycleSession(-1)]
+            ));
+        }
+
+        // Sidebar Sessions can navigate past index 4 and open the selected session directly.
+        s.focus = FocusPane::Sidebar;
+        s.sidebar_section = SidebarSection::Sessions;
+        s.sidebar_index = 0;
+        {
+            let mut k = Keys {
+                s: &mut s,
+                codex_models: &[],
+                links: &mut links,
+                settings: &mut settings,
+                active_sessions: &active_sessions,
+                inspector_nav: &mut nav,
+                out: Vec::new(),
+            };
+            for _ in 0..6 {
+                k.key(press(KeyCode::Down, KeyModifiers::NONE));
+            }
+            assert_eq!(k.s.sidebar_index, 6);
+            k.key(press(KeyCode::Enter, KeyModifiers::NONE));
+            assert!(matches!(
+                k.out.as_slice(),
+                [Effect::OpenSession(sess)] if sess.id == "sess-6"
+            ));
+        }
+
+        // Inspector mode enters on Active Sessions when multiple sessions exist, and switches/closes.
+        s.focus = FocusPane::Composer;
+        {
+            let mut k = Keys {
+                s: &mut s,
+                codex_models: &[],
+                links: &mut links,
+                settings: &mut settings,
+                active_sessions: &active_sessions,
+                inspector_nav: &mut nav,
+                out: Vec::new(),
+            };
+            k.key(press(KeyCode::Char('i'), KeyModifiers::CONTROL));
+            assert_eq!(k.s.focus, FocusPane::Inspector);
+            assert_eq!(k.inspector_nav.section, InspectorSection::Sessions);
+            assert_eq!(k.inspector_nav.session_index, 0);
+            k.key(press(KeyCode::Down, KeyModifiers::NONE));
+            k.key(press(KeyCode::Enter, KeyModifiers::NONE));
+            k.key(press(KeyCode::Char('x'), KeyModifiers::NONE));
+            assert!(matches!(
+                k.out.as_slice(),
+                [Effect::SelectSession(2), Effect::CloseSession(2)]
+            ));
+        }
+    }
+
+    #[test]
+    fn config_help_and_live_reload_from_meissa_toml() {
+        let dir = std::env::temp_dir().join(format!(
+            "meissa-cfg-reload-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("meissa.toml");
+        std::fs::write(
+            &cfg_path,
+            "[general]\nshow_sidebar = false\nshow_mode_tips = false\n[look]\ntheme = \"paper\"\n[shortcuts]\n\"Ctrl+T\" = \"F8\"\n",
+        )
+        .unwrap();
+
+        let mut base_cfg = AppConfig::default();
+        let mut base_prefs = acrux::ui::prefs::Prefs::demo();
+        let loaded = crate::meissa_config::MeissaConfig::load_or_init(
+            Some(&cfg_path),
+            false,
+            &base_cfg,
+            &base_prefs,
+        );
+        assert!(loaded.warning.is_none());
+        loaded.config.apply_to(&mut base_cfg, &mut base_prefs);
+
+        let mut s = AppState::new(".".into(), base_cfg);
+        assert!(!s.show_sidebar);
+        assert_eq!(s.config.theme_mode, acrux::orbit::config::ThemeMode::Laptop);
+        let mut links = Links::new(true);
+        let mut settings = SettingsSheet::from_loaded(&loaded, base_prefs, true);
+        let mut nav = InspectorNav::default();
+
+        // /config-help opens Settings directly on the Config tab showing all available values.
+        {
+            let mut k = Keys {
+                s: &mut s,
+                codex_models: &[],
+                links: &mut links,
+                settings: &mut settings,
+                active_sessions: &[],
+                inspector_nav: &mut nav,
+                out: Vec::new(),
+            };
+            k.submit("/config-help".into());
+            assert!(k.s.show_settings);
+            assert_eq!(k.settings.page, SettingsPage::Config);
+            assert!(!k.settings.rows(k.s).is_empty());
+        }
+
+        // Edit meissa.toml on disk and run /reload-config to apply changes live.
+        std::fs::write(
+            &cfg_path,
+            "[general]\nshow_sidebar = true\nshow_mode_tips = true\n[look]\ntheme = \"slate\"\n[shortcuts]\n\"Ctrl+B\" = \"F9\"\n",
+        )
+        .unwrap();
+        s.show_settings = false;
+        {
+            let mut k = Keys {
+                s: &mut s,
+                codex_models: &[],
+                links: &mut links,
+                settings: &mut settings,
+                active_sessions: &[],
+                inspector_nav: &mut nav,
+                out: Vec::new(),
+            };
+            k.submit("/reload-config".into());
+            assert!(k.s.show_sidebar);
+            assert!(k.settings.prefs.show_mode_tips);
+            assert_eq!(k.s.config.theme_mode, acrux::orbit::config::ThemeMode::Slate);
+            assert_eq!(k.settings.prefs.shortcuts.get("Ctrl+B").map(String::as_str), Some("F9"));
+            // F9 now enters Sidebar mode via the reloaded [shortcuts] override.
+            k.key(press(KeyCode::F(9), KeyModifiers::NONE));
+            assert_eq!(k.s.focus, FocusPane::Sidebar);
+            // Ctrl+L returns from Sidebar to Composer mode.
+            k.key(press(KeyCode::Char('l'), KeyModifiers::CONTROL));
+            assert_eq!(k.s.focus, FocusPane::Composer);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conversation_mode_answers_permissions_even_with_draft() {
+        let mut s = AppState::new(".".into(), AppConfig::default());
+        s.input_lines = vec!["draft in progress".into()];
+        s.focus = FocusPane::Stream;
+        s.pending_permission = Some(acrux::orbit::acp::PermissionRequest {
+            rpc_id: serde_json::json!(1),
+            session_id: "sess-1".into(),
+            tool_call_id: "tc-1".into(),
+            title: "Run command".into(),
+            kind: acrux::orbit::acp::ToolCallKind::Execute,
+            summary: "cargo test".into(),
+            raw_input: String::new(),
+            options: vec![acrux::orbit::acp::PermissionOption {
+                option_id: "allow_once".into(),
+                name: "Allow once".into(),
+                kind: "allow_once".into(),
+            }],
+        });
+        let mut links = Links::new(true);
+        let mut settings = SettingsSheet::new(true);
+        let mut nav = InspectorNav::default();
+        let mut k = Keys {
+            s: &mut s,
+            codex_models: &[],
+            links: &mut links,
+            settings: &mut settings,
+            active_sessions: &[],
+            inspector_nav: &mut nav,
+            out: Vec::new(),
+        };
+        k.key(press(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(matches!(k.out.as_slice(), [Effect::Cmd(Cmd::Permission(_))]));
+    }
+
+    #[test]
+    fn commands_list_scrolls_with_page_keys_home_end_and_sidebar_mouse_wheel() {
+        let mut s = AppState::new(".".into(), AppConfig::default());
+        assert!(s.slash_commands.len() > 15);
+        let max_cmd = s.slash_commands.len() - 1;
+        let mut links = Links::new(true);
+        let mut settings = SettingsSheet::new(true);
+        let mut nav = InspectorNav::default();
+
+        // Hovering over the left sidebar in Composer mode scrolls Commands without stealing focus.
+        s.focus = FocusPane::Composer;
+        {
+            let mut k = Keys {
+                s: &mut s,
+                codex_models: &[],
+                links: &mut links,
+                settings: &mut settings,
+                active_sessions: &[],
+                inspector_nav: &mut nav,
+                out: Vec::new(),
+            };
+            k.mouse(
+                MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column: 10,
+                    row: 25,
+                    modifiers: KeyModifiers::NONE,
+                },
+                140,
+            );
+            assert_eq!(k.s.focus, FocusPane::Composer);
+            assert_eq!(k.s.sidebar_section, SidebarSection::Commands);
+            assert_eq!(k.s.sidebar_index, 3);
+        }
+
+        // In Sidebar mode on Commands, PageDown/PageUp/g/G scroll commands instead of the stream.
+        s.focus = FocusPane::Sidebar;
+        s.sidebar_section = SidebarSection::Commands;
+        s.sidebar_index = 0;
+        s.stream_scroll = 5;
+        {
+            let mut k = Keys {
+                s: &mut s,
+                codex_models: &[],
+                links: &mut links,
+                settings: &mut settings,
+                active_sessions: &[],
+                inspector_nav: &mut nav,
+                out: Vec::new(),
+            };
+            k.key(press(KeyCode::PageDown, KeyModifiers::NONE));
+            assert_eq!(k.s.sidebar_index, 8);
+            assert_eq!(k.s.stream_scroll, 5);
+            k.key(press(KeyCode::Char('G'), KeyModifiers::SHIFT));
+            assert_eq!(k.s.sidebar_index, max_cmd);
+            k.key(press(KeyCode::Char('g'), KeyModifiers::NONE));
+            assert_eq!(k.s.sidebar_index, 0);
+        }
+
+        // In Composer with `/` autocomplete open, PageDown scrolls autocomplete instead of stream.
+        s.focus = FocusPane::Composer;
+        s.input_lines = vec!["/".into()];
+        s.cursor_col = 1;
+        s.autocomplete_idx = 0;
+        {
+            let mut k = Keys {
+                s: &mut s,
+                codex_models: &[],
+                links: &mut links,
+                settings: &mut settings,
+                active_sessions: &[],
+                inspector_nav: &mut nav,
+                out: Vec::new(),
+            };
+            k.key(press(KeyCode::PageDown, KeyModifiers::NONE));
+            assert_eq!(k.s.autocomplete_idx, 6);
+            assert_eq!(k.s.stream_scroll, 5);
+        }
     }
 }

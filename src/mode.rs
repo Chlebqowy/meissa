@@ -2,6 +2,8 @@
 //! plus Settings. The active [`Mode`] is always derived from the current state, never tracked
 //! separately, so focus and mode cannot disagree.
 
+use std::collections::BTreeMap;
+
 use acrux::orbit::state::{AppState, FocusPane};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -38,23 +40,35 @@ impl Mode {
         }
     }
 
+    /// Mode-switching hints ("Change mode"), respecting custom `[shortcuts]` overrides.
+    pub fn switch_guide(overrides: &BTreeMap<String, String>) -> String {
+        let k = |spec: &str| crate::shortcuts::display_key(spec, overrides);
+        format!(
+            "{} composer · {} conversation · {} sidebar · {} inspector · {} settings · {} keys",
+            k("Ctrl+L"),
+            k("Ctrl+Shift+M"),
+            k("Ctrl+B"),
+            k("Ctrl+I"),
+            k("Ctrl+,"),
+            k("F1"),
+        )
+    }
+
     /// Short mode-specific key hints shown in the mode guide bar.
-    pub fn guide(self) -> &'static str {
+    pub fn guide(self, overrides: &BTreeMap<String, String>) -> String {
         match self {
-            Self::Composer => {
-                "Ctrl+L composer · Ctrl+Shift+M conversation · Ctrl+B sidebar · Ctrl+I inspector · Ctrl+, settings"
-            }
+            Self::Composer => Self::switch_guide(overrides),
             Self::Conversation => {
-                "↑↓/jk scroll · g/G top/end · [/] tool · o toggle · t thought · c copy · y/a/n permit · i/Esc composer"
+                "↑↓/jk scroll · g/G top/end · [/] tool · ←→/hl/o fold · t thought · c copy · y/a/n permit · i/Esc composer".to_owned()
             }
             Self::Sidebar => {
-                "1-6 section · ←→/hl/Tab section · ↑↓/jk row · Enter open · n new · s sync · c save · i/Esc composer"
+                "1-6 section · ←→/hl/Tab section · ↑↓/jk row · Enter open · n new · s sync · c save · i/Esc composer".to_owned()
             }
             Self::Inspector => {
-                "↑↓/jk tool · Enter/Space toggle · r refresh limits · i/Esc composer"
+                "←→/hl/Tab section · ↑↓/jk/Ctrl+jk row · Enter switch/toggle · n new · x close · r limits · i/Esc composer".to_owned()
             }
             Self::Settings => {
-                "Tab/1-6 page · ↑↓/jk row · ←→/hl adjust · Enter edit · Esc close"
+                "Tab/1-7 page · ↑↓/jk row · ←→/hl adjust · Enter edit · r reload · Esc close".to_owned()
             }
         }
     }

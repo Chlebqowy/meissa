@@ -23,8 +23,15 @@ pub const BUSY: &str = "◌";
 /// Top-level 3-region spacious shell:
 /// [Left Sidebar (optional)] │ [Center Stream + Composer] │ [Right Inspector (optional)]
 /// [1-line quiet Status Footer]
-pub fn render(frame: &mut Frame, state: &AppState, links: &crate::links::Links, settings: &crate::settings::SettingsSheet) {
-    render_inner(frame, state, settings);
+pub fn render(
+    frame: &mut Frame,
+    state: &AppState,
+    links: &crate::links::Links,
+    settings: &crate::settings::SettingsSheet,
+    sessions: &[crate::sessions::ActiveSession],
+    inspector_nav: &crate::sessions::InspectorNav,
+) {
+    render_inner(frame, state, settings, sessions, inspector_nav);
     if links.open {
         links::render(frame, frame.area(), state, links);
     }
@@ -90,7 +97,13 @@ fn apply_bg_gradients(frame: &mut Frame, t: &crate::theme::Theme) {
     }
 }
 
-fn render_inner(frame: &mut Frame, state: &AppState, settings: &crate::settings::SettingsSheet) {
+fn render_inner(
+    frame: &mut Frame,
+    state: &AppState,
+    settings: &crate::settings::SettingsSheet,
+    sessions: &[crate::sessions::ActiveSession],
+    inspector_nav: &crate::sessions::InspectorNav,
+) {
     let canvas = crate::theme::of(state);
     let area = frame.area();
 
@@ -111,12 +124,21 @@ fn render_inner(frame: &mut Frame, state: &AppState, settings: &crate::settings:
         || state.show_settings;
     let active_mode = crate::mode::Mode::of(state);
     let show_guide = !overlay_open && active_mode.show_guide(settings.prefs.show_mode_tips) && area.height >= 10;
+    // Outside Composer, show both the active mode's keys and the "Change mode" switch line
+    // (mirroring Acrux's paired mode guide) when the terminal has enough vertical room.
+    let guide_rows: u16 = if !show_guide {
+        0
+    } else if active_mode != crate::mode::Mode::Composer && area.height >= 16 {
+        2
+    } else {
+        1
+    };
 
-    // Main workspace + optional 1-line mode guide + 1-line status bar.
-    let (main_area, guide_area, status_area) = if show_guide {
+    // Main workspace + optional 1-2 line mode guide + 1-line status bar.
+    let (main_area, guide_area, status_area) = if guide_rows > 0 {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Min(6), Constraint::Length(1), Constraint::Length(1)])
+            .constraints([Constraint::Min(6), Constraint::Length(guide_rows), Constraint::Length(1)])
             .split(area);
         (chunks[0], Some(chunks[1]), chunks[2])
     } else {
@@ -147,23 +169,23 @@ fn render_inner(frame: &mut Frame, state: &AppState, settings: &crate::settings:
 
     let mut col_idx = 0;
     if show_left {
-        sidebar::render(frame, cols[col_idx], state);
+        sidebar::render(frame, cols[col_idx], state, sessions);
         col_idx += 1;
     }
     let center_area = cols[col_idx];
     col_idx += 1;
     if show_right {
-        inspector::render(frame, cols[col_idx], state);
+        inspector::render(frame, cols[col_idx], state, sessions, inspector_nav);
     }
 
     render_center(frame, center_area, state, settings);
 
     if let Some(ga) = guide_area {
-        render_mode_guide(frame, ga, state, active_mode);
+        render_mode_guide(frame, ga, state, active_mode, &settings.prefs.shortcuts);
     }
 
     // Quiet 1-line status bar
-    statusbar::render(frame, status_area, state);
+    statusbar::render(frame, status_area, state, sessions);
 
     // Floating slash-command autocomplete popup (anchored above composer)
     let matches = state.matching_slash_commands();
@@ -194,7 +216,13 @@ fn render_inner(frame: &mut Frame, state: &AppState, settings: &crate::settings:
 
     // Keybindings cheatsheet modal (F1 / /keys / /help)
     if state.show_keybinds {
-        overlays::render_keybinds_modal(frame, area, state, &settings.prefs.shortcuts);
+        overlays::render_keybinds_modal(
+            frame,
+            area,
+            state,
+            &settings.prefs.shortcuts,
+            &settings.config_path_display(),
+        );
     }
 
     // Visual Settings & Defaults modal (Ctrl+, / /settings / /config)
@@ -203,7 +231,13 @@ fn render_inner(frame: &mut Frame, state: &AppState, settings: &crate::settings:
     }
 }
 
-fn render_mode_guide(frame: &mut Frame, area: Rect, state: &AppState, mode: crate::mode::Mode) {
+fn render_mode_guide(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    mode: crate::mode::Mode,
+    overrides: &std::collections::BTreeMap<String, String>,
+) {
     use crate::state::truncate_ellipsis;
     use ratatui::style::Modifier;
     use ratatui::text::{Line, Span};
@@ -213,18 +247,32 @@ fn render_mode_guide(frame: &mut Frame, area: Rect, state: &AppState, mode: crat
     let badge_bg = if mode == crate::mode::Mode::Composer { t.surface_raised } else { t.accent };
     let badge_fg = if mode == crate::mode::Mode::Composer { t.accent_strong } else { t.text_on_accent };
     let badge = format!(" {} ", mode.label());
+    let mode_hints = mode.guide(overrides);
     let hints = truncate_ellipsis(
-        mode.guide(),
+        &mode_hints,
         (area.width as usize).saturating_sub(badge.chars().count() + 3),
     );
-    let line = Line::from(vec![
+    let mut lines = vec![Line::from(vec![
         Span::raw(" "),
         Span::styled(badge, Style::default().fg(badge_fg).bg(badge_bg).add_modifier(Modifier::BOLD)),
         Span::raw("  "),
         Span::styled(hints, Style::default().fg(t.text_muted)),
-    ]);
+    ])];
+    if area.height >= 2 && mode != crate::mode::Mode::Composer {
+        let label = " Switch ";
+        let switch_hints = truncate_ellipsis(
+            &crate::mode::Mode::switch_guide(overrides),
+            (area.width as usize).saturating_sub(label.chars().count() + 3),
+        );
+        lines.push(Line::from(vec![
+            Span::raw(" "),
+            Span::styled(label, Style::default().fg(t.accent_strong).bg(t.surface_raised)),
+            Span::raw("  "),
+            Span::styled(switch_hints, Style::default().fg(t.text_muted)),
+        ]));
+    }
     frame.render_widget(
-        Paragraph::new(line).style(Style::default().bg(t.bg).fg(t.text_muted)),
+        Paragraph::new(lines).style(Style::default().bg(t.bg).fg(t.text_muted)),
         area,
     );
 }
@@ -286,7 +334,7 @@ fn render_center(frame: &mut Frame, area: Rect, state: &AppState, settings: &cra
     };
     let composer_area = rows[idx];
 
-    stream::render(frame, stream_area, state, &settings.prefs);
+    stream::render(frame, stream_area, state, &settings.prefs, &settings.config_path_display());
     if let Some(pa) = perm_area {
         stream::render_permission_prompt(frame, pa, state);
     }

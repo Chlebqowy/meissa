@@ -1,4 +1,5 @@
 use crate::acp::{PlanStatus, ToolCallStatus};
+use crate::sessions::{ActiveSession, InspectorNav, InspectorSection, SessionStatus, agent_short};
 use crate::ui::section_header;
 use crate::state::{truncate_ellipsis, AppState, FocusPane};
 use ratatui::layout::Rect;
@@ -8,7 +9,13 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Padding, Paragraph};
 use ratatui::Frame;
 
-pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
+pub fn render(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    sessions: &[ActiveSession],
+    nav: &InspectorNav,
+) {
     let mut themed = crate::theme::of(state);
     themed.surface = themed.surface_alt;
     let t = &themed;
@@ -45,10 +52,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     } else {
         ("● Idle".to_string(), t.success)
     };
-    // Meissa's icon (3 rows, square) sits in the top-right corner, beside the first three rows.
-    let icon = crate::icon::size_for(3);
-    let icon_w = if inner.width >= 24 && inner.height >= 8 { icon.width + 1 } else { 0 };
-    let pad = max_w.saturating_sub(activity.chars().count() + timer.len() + icon_w as usize);
+    let pad = max_w.saturating_sub(activity.chars().count() + timer.len());
     lines.push(Line::from(vec![
         Span::styled(
             activity,
@@ -58,9 +62,6 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
         Span::styled(timer, Style::default().fg(t.text_muted)),
     ]));
     lines.push(Line::from(""));
-    if icon_w > 0 {
-        lines.push(Line::from(""));
-    }
 
     // Section 1: Steps checklist
     let done_steps = state
@@ -111,89 +112,61 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     }
     lines.push(Line::from(""));
 
-    // Section 2: Live tool-call timeline with expandable args/output/diff
+    // Section 2: Active sessions (live current + parked background sessions, stable creation order)
+    let sess_focused = focused && nav.section == InspectorSection::Sessions;
+    let attention = sessions.iter().filter(|s| s.status.needs_attention()).count();
+    let limited = sessions.iter().filter(|s| s.status == SessionStatus::OutOfUsage).count();
+    let working = sessions.iter().filter(|s| s.status == SessionStatus::Working).count();
+    let (sess_meta, sess_tone) = if attention > 0 {
+        (format!("{attention} waiting"), t.warning)
+    } else if limited > 0 {
+        (format!("{limited} limit"), t.danger)
+    } else if working > 0 {
+        (format!("{working} working"), t.success)
+    } else {
+        (sessions.len().to_string(), t.blue)
+    };
     lines.push(section_header(
-        "◈",
-        "Tools",
-        Some(state.tools.len().to_string()),
-        t.success,
-        true,
+        "◎",
+        "Active sessions",
+        Some(sess_meta),
+        sess_tone,
+        sess_focused || !focused,
         t,
     ));
-
-    if state.tools.is_empty() {
+    if sessions.is_empty() {
         lines.push(Line::from(Span::styled(
-            "  No tool calls yet",
+            "  No active sessions",
             Style::default().fg(t.text_muted),
         )));
     } else {
-        for (idx, tc) in state.tools.iter().enumerate() {
-            let selected = focused && idx == state.inspector_tool_index;
+        let cap = 6usize;
+        let sel = nav.session_index.min(sessions.len().saturating_sub(1));
+        let start = if sess_focused && sel >= cap {
+            (sel + 1 - cap).min(sessions.len().saturating_sub(cap))
+        } else {
+            0
+        };
+        for (off, sess) in sessions.iter().skip(start).take(cap).enumerate() {
+            let idx = start + off;
+            let selected = sess_focused && idx == sel;
             let row_bg = if selected { t.surface_active } else { t.surface };
-            let (sym, sc) = match tc.status {
-                ToolCallStatus::Completed => ("✓", t.success),
-                ToolCallStatus::Failed => ("×", t.danger),
-                ToolCallStatus::InProgress => (crate::ui::BUSY, t.info),
-                ToolCallStatus::Pending => ("○", t.text_muted),
-            };
-            let dur = tc.duration_label();
-            let (cat_glyph, cat_color) = crate::ui::tool_style(tc.kind, t);
-            let title_w = max_w.saturating_sub(dur.len() + 8);
-            let title = truncate_ellipsis(&tc.title, title_w);
-            let spacer = max_w.saturating_sub(6 + title.chars().count() + dur.len());
-
+            let marker = if selected || sess.active { "▌ " } else { "  " };
+            let marker_col = if selected || sess.active { t.accent } else { t.surface };
+            let st_col = sess.status.color(t);
+            let tag = agent_short(sess.backend);
+            let title_w = max_w.saturating_sub(5 + tag.len());
+            let title = truncate_ellipsis(&sess.title, title_w);
+            let gap = max_w.saturating_sub(4 + title.chars().count() + 1 + tag.len());
+            let title_fg = if sess.active || selected { t.text } else { t.text_secondary };
+            let title_mod = if sess.active { Modifier::BOLD } else { Modifier::empty() };
             lines.push(Line::from(vec![
-                Span::styled(
-                    if selected { "▌ " } else { "  " },
-                    Style::default().fg(t.accent).bg(row_bg),
-                ),
-                Span::styled(format!("{sym} "), Style::default().fg(sc).bg(row_bg)),
-                Span::styled(format!("{cat_glyph} "), Style::default().fg(cat_color).bg(row_bg)),
-                Span::styled(
-                    title,
-                    Style::default()
-                        .fg(cat_color)
-                        .bg(row_bg)
-                        .add_modifier(if tc.expanded {
-                            Modifier::BOLD
-                        } else {
-                            Modifier::empty()
-                        }),
-                ),
-                Span::styled(" ".repeat(spacer.max(1)), Style::default().bg(row_bg)),
-                Span::styled(dur, Style::default().fg(t.text_muted).bg(row_bg)),
+                Span::styled(marker, Style::default().fg(marker_col).bg(row_bg)),
+                Span::styled(format!("{} ", sess.status.glyph()), Style::default().fg(st_col).bg(row_bg)),
+                Span::styled(title, Style::default().fg(title_fg).bg(row_bg).add_modifier(title_mod)),
+                Span::styled(" ".repeat(gap + 1), Style::default().bg(row_bg)),
+                Span::styled(tag, Style::default().fg(t.text_muted).bg(row_bg)),
             ]));
-
-            if tc.expanded {
-                if let Some(diff) = &tc.diff_preview {
-                    for dline in diff.lines().skip(2).take(4) {
-                        let (fg, bg) = if dline.starts_with('+') {
-                            (t.success, t.diff_add_bg)
-                        } else if dline.starts_with('-') {
-                            (t.danger, t.diff_del_bg)
-                        } else {
-                            (t.text_secondary, t.surface_code)
-                        };
-                        lines.push(Line::from(vec![
-                            Span::raw("    "),
-                            Span::styled(
-                                truncate_ellipsis(dline, max_w.saturating_sub(4)),
-                                Style::default().fg(fg).bg(bg),
-                            ),
-                        ]));
-                    }
-                } else if !tc.raw_output.is_empty() {
-                    for oline in tc.raw_output.lines().take(2) {
-                        lines.push(Line::from(vec![
-                            Span::styled("    ", Style::default()),
-                            Span::styled(
-                                truncate_ellipsis(oline, max_w.saturating_sub(4)),
-                                Style::default().fg(t.text_muted),
-                            ),
-                        ]));
-                    }
-                }
-            }
         }
     }
     lines.push(Line::from(""));
@@ -363,11 +336,96 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
             Span::styled("Off  ·  Ctrl+Y", Style::default().fg(t.text_muted)),
         ]));
     }
+    lines.push(Line::from(""));
+
+    // Section 7: Live tool-call timeline with expandable args/output/diff (at the bottom so long
+    // tool lists never push Usage, Limits, or Remote off screen)
+    let tools_focused = focused && nav.section == InspectorSection::Tools;
+    lines.push(section_header(
+        "◈",
+        "Tools",
+        Some(state.tools.len().to_string()),
+        t.success,
+        tools_focused || !focused,
+        t,
+    ));
+    if state.tools.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  No tool calls yet",
+            Style::default().fg(t.text_muted),
+        )));
+    } else {
+        for (idx, tc) in state.tools.iter().enumerate() {
+            let selected = tools_focused && idx == state.inspector_tool_index;
+            let row_bg = if selected { t.surface_active } else { t.surface };
+            let (sym, sc) = match tc.status {
+                ToolCallStatus::Completed => ("✓", t.success),
+                ToolCallStatus::Failed => ("×", t.danger),
+                ToolCallStatus::InProgress => (crate::ui::BUSY, t.info),
+                ToolCallStatus::Pending => ("○", t.text_muted),
+            };
+            let dur = tc.duration_label();
+            let (cat_glyph, cat_color) = crate::ui::tool_style(tc.kind, t);
+            let title_w = max_w.saturating_sub(dur.len() + 8);
+            let title = truncate_ellipsis(&tc.title, title_w);
+            let spacer = max_w.saturating_sub(6 + title.chars().count() + dur.len());
+
+            lines.push(Line::from(vec![
+                Span::styled(
+                    if selected { "▌ " } else { "  " },
+                    Style::default().fg(t.accent).bg(row_bg),
+                ),
+                Span::styled(format!("{sym} "), Style::default().fg(sc).bg(row_bg)),
+                Span::styled(format!("{cat_glyph} "), Style::default().fg(cat_color).bg(row_bg)),
+                Span::styled(
+                    title,
+                    Style::default()
+                        .fg(cat_color)
+                        .bg(row_bg)
+                        .add_modifier(if tc.expanded {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
+                Span::styled(" ".repeat(spacer.max(1)), Style::default().bg(row_bg)),
+                Span::styled(dur, Style::default().fg(t.text_muted).bg(row_bg)),
+            ]));
+
+            if tc.expanded {
+                if let Some(diff) = &tc.diff_preview {
+                    for dline in diff.lines().skip(2).take(4) {
+                        let (fg, bg) = if dline.starts_with('+') {
+                            (t.success, t.diff_add_bg)
+                        } else if dline.starts_with('-') {
+                            (t.danger, t.diff_del_bg)
+                        } else {
+                            (t.text_secondary, t.surface_code)
+                        };
+                        lines.push(Line::from(vec![
+                            Span::raw("    "),
+                            Span::styled(
+                                truncate_ellipsis(dline, max_w.saturating_sub(4)),
+                                Style::default().fg(fg).bg(bg),
+                            ),
+                        ]));
+                    }
+                } else if !tc.raw_output.is_empty() {
+                    for oline in tc.raw_output.lines().take(2) {
+                        lines.push(Line::from(vec![
+                            Span::styled("    ", Style::default()),
+                            Span::styled(
+                                truncate_ellipsis(oline, max_w.saturating_sub(4)),
+                                Style::default().fg(t.text_muted),
+                            ),
+                        ]));
+                    }
+                }
+            }
+        }
+    }
 
     frame.render_widget(Paragraph::new(lines).style(Style::default().bg(t.surface)), inner);
-    if icon_w > 0 {
-        crate::icon::draw(frame, Rect::new(inner.right() - icon.width, inner.y, icon.width, icon.height), state.backend, t.surface);
-    }
 }
 
 fn render_limit_row(

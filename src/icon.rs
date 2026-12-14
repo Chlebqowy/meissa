@@ -40,7 +40,7 @@ struct Key {
 
 struct Icon {
     picker: Picker,
-    /// Encoded images (the home screen's large icon and the inspector's small one, per engine
+    /// Encoded images (the home screen's large icon and the sidebar's top-left logo, per engine
     /// and background), oldest first.
     cached: Vec<(Key, Protocol)>,
 }

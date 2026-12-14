@@ -1,3 +1,4 @@
+use crate::sessions::{ActiveSession, SessionStatus};
 use crate::theme::{blend, rgb_color, Theme};
 use crate::ui::mode_tone;
 use crate::state::{truncate_ellipsis, AppState, ConnectionState};
@@ -7,7 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
+pub fn render(frame: &mut Frame, area: Rect, state: &AppState, sessions: &[ActiveSession]) {
     let themed = crate::theme::of(state);
     let t = &themed;
     let conn_color = match state.connection {
@@ -66,6 +67,23 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     left_spans.extend(seg(conn_text, conn_fg, t.tint_pair(conn_fg)));
     left_spans.push(Span::raw(" "));
     left_spans.extend(seg(state.current_mode_name().to_string(), mode_col, t.tint_pair(mode_col)));
+    let bg_count = sessions.iter().filter(|s| !s.active).count();
+    if bg_count > 0 {
+        let bg_wait = sessions.iter().filter(|s| !s.active && s.status.needs_attention()).count();
+        let bg_work = sessions.iter().filter(|s| !s.active && s.status == SessionStatus::Working).count();
+        let bg_unread = sessions.iter().filter(|s| !s.active && s.status == SessionStatus::Unread).count();
+        let (label, col) = if bg_wait > 0 {
+            (format!("! {bg_wait} waiting"), t.warning)
+        } else if bg_work > 0 {
+            (format!("{} {bg_work} bg", crate::ui::BUSY), t.success)
+        } else if bg_unread > 0 {
+            (format!("● {bg_unread} unread"), t.accent_strong)
+        } else {
+            (format!("+{bg_count} bg"), t.text_muted)
+        };
+        left_spans.push(Span::raw(" "));
+        left_spans.extend(seg(label, col, t.tint_pair(col)));
+    }
     left_spans.push(Span::raw("  "));
     left_spans.extend(vec![
         Span::styled(
@@ -82,11 +100,11 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     let right_text = if let Some(toast) = state.active_toast() {
         format!("{toast} ")
     } else if state.turn_active {
-        "Esc cancel · Ctrl+P palette ".to_string()
-    } else if area.width >= 125 {
-        "F1 keys · Ctrl+P palette · Ctrl+G engine · Ctrl+U setup · Ctrl+T theme ".to_string()
+        "Esc cancel · Ctrl+O mode · Ctrl+P palette ".to_string()
+    } else if area.width >= 140 {
+        "Ctrl+O mode · Ctrl+P palette · F1 keys · Ctrl+G engine · Ctrl+U setup · Ctrl+T theme ".to_string()
     } else {
-        "F1 keys · Ctrl+P palette · Ctrl+T theme ".to_string()
+        "Ctrl+O mode · Ctrl+P palette · F1 keys · Ctrl+T theme ".to_string()
     };
 
     let left_len: usize = left_spans.iter().map(|s| s.content.chars().count()).sum();
