@@ -39,6 +39,9 @@ The packages are unsigned, so Windows SmartScreen or macOS Gatekeeper may warn y
 update. Switch once with `sudo apt install --allow-downgrades ./meissa_*.deb`,
 `sudo dnf downgrade ./meissa-*.fedora.*.rpm` or
 `sudo zypper install --oldpackage --allow-unsigned-rpm ./meissa-*.opensuse.*.rpm`.
+On Windows, first uninstall the old combined **Acrux AI and Meissa** (listed as **Acrux AI** if you
+have updated Acrux since), or `meissa` keeps starting the old copy. Then run this setup, and
+[Acrux AI's](https://github.com/Chlebqowy/acrux/releases) if you use it.
 
 ### From source
 
