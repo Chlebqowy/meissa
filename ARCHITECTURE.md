@@ -67,7 +67,7 @@ examples/icon/     the icon generator (headless.rs renders, mark.rs draws the st
 plan/              open work
 src/workspace.rs   Workspace picker path input, disk folder suggestions, and Tab completion
 src/ui/            Deck's renderers: mod (shell, breakpoints, COLUMN, BUSY), sidebar, stream,
-                   turn (skills / subagents / files modified under each turn), composer,
+                   turn (skills / subagents / background commands / files modified under each turn), composer,
                    inspector, statusbar, overlays (palette, pickers, setup, keys), settings, links (QR)
 assets/meissa.png  the icon (256 px; website, docs); meissa-<engine>.png one per engine, used in the TUI
 site/              the Meissa website (static, not deployed)

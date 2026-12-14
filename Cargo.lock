@@ -131,7 +131,7 @@ dependencies = [
 [[package]]
 name = "acrux-ai"
 version = "1.0.0-pre"
-source = "git+https://github.com/Chlebqowy/acrux?rev=f9cc913b78454eb21b31e941812e12d42e2a603c#f9cc913b78454eb21b31e941812e12d42e2a603c"
+source = "git+https://github.com/Chlebqowy/acrux?rev=980b875c655303bab55c456d9f2cb8b84867d726#980b875c655303bab55c456d9f2cb8b84867d726"
 dependencies = [
  "acrux-apphost",
  "anyhow",
@@ -172,7 +172,7 @@ dependencies = [
 [[package]]
 name = "acrux-apphost"
 version = "0.1.0"
-source = "git+https://github.com/Chlebqowy/acrux?rev=f9cc913b78454eb21b31e941812e12d42e2a603c#f9cc913b78454eb21b31e941812e12d42e2a603c"
+source = "git+https://github.com/Chlebqowy/acrux?rev=980b875c655303bab55c456d9f2cb8b84867d726#980b875c655303bab55c456d9f2cb8b84867d726"
 dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",

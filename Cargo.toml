@@ -10,7 +10,7 @@ publish = false
 [dependencies]
 # Acrux's engine (`acrux::orbit`): agent backends, ACP, bridge, usage, cloud sync. It lives only in
 # the Acrux repo; `scripts/sync-acrux.sh` moves this pin before a release.
-acrux = { package = "acrux-ai", git = "https://github.com/Chlebqowy/acrux", rev = "f9cc913b78454eb21b31e941812e12d42e2a603c" }
+acrux = { package = "acrux-ai", git = "https://github.com/Chlebqowy/acrux", rev = "980b875c655303bab55c456d9f2cb8b84867d726" }
 ratatui = "0.30"
 crossterm = { version = "0.29", features = ["event-stream"] }
 # The Meissa icon on the home screen: sixel / kitty / iTerm2, half blocks elsewhere.

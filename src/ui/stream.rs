@@ -247,7 +247,11 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, prefs: &acrux::ui
 
             StreamItem::ToolInline { tool_call_id } => {
                 if let Some(tc) = state.tools.iter().find(|x| x.id == *tool_call_id) {
+                    // A background command "completes" when it is launched: mark it, not ✓.
+                    let background = tc.is_background_shell();
+                    let tag = if background { "background · " } else { "" };
                     let (sym, status_color) = match tc.status {
+                        ToolCallStatus::Completed if background => ("◎", t.info),
                         ToolCallStatus::Completed => ("✓", t.success),
                         ToolCallStatus::Failed => ("×", t.danger),
                         ToolCallStatus::InProgress => (crate::ui::BUSY, t.info),
@@ -267,7 +271,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, prefs: &acrux::ui
                     let row_bg = t.surface;
 
                     let (cat_glyph, cat_color) = crate::ui::tool_style(tc.kind, t);
-                    let used = 2 + 2 + 2 + tc.title.len() + 3 + loc.chars().count() + 3 + dur.len() + 1;
+                    let used = 2 + 2 + 2 + tc.title.len() + 3 + loc.chars().count() + 3 + tag.chars().count() + dur.len() + 1;
                     let pad = width.saturating_sub(used);
 
                     lines.push(Line::from(vec![
@@ -293,6 +297,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, prefs: &acrux::ui
                         Span::styled(" · ", Style::default().fg(t.text_muted).bg(row_bg)),
                         Span::styled(loc, Style::default().fg(t.text_secondary).bg(row_bg)),
                         Span::styled(" ".repeat(pad.max(1)), Style::default().bg(row_bg)),
+                        Span::styled(tag, Style::default().fg(t.info).bg(row_bg)),
                         Span::styled(format!("{dur} "), Style::default().fg(t.text_muted).bg(row_bg)),
                     ]));
                 }

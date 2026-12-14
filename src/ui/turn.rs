@@ -1,4 +1,5 @@
-//! What a turn used, under its replies: skills, subagents and the files it modified. The same
+//! What a turn used, under its replies: skills, subagents, background commands and the files it
+//! modified. The same
 //! extraction Acrux's conversation uses (`acrux::ui::chat_files`, `conversation::touched`), drawn
 //! as plain lines (no folding).
 
@@ -112,6 +113,30 @@ pub fn summary(turn: &Turn<'_>, state: &AppState, prefs: &Prefs, width: usize, t
                 Span::styled(kind, Style::default().fg(t.text)),
                 Span::styled(format!("  {what}"), Style::default().fg(t.text_secondary)),
                 Span::styled(format!("  {}", tc.duration_label()), Style::default().fg(t.text_muted)),
+            ]));
+        }
+    }
+
+    // Sub-agents' own commands stay with their sub-agent.
+    let background: Vec<_> = turn.tools.iter().filter(|tc| tc.parent_id.is_none() && tc.is_background_shell()).collect();
+    if !background.is_empty() {
+        let mut head = label("Background", "◎", t.info);
+        head.push(Span::styled(format!(" {}", background.len()), Style::default().fg(t.text_muted)));
+        out.push(Line::from(head));
+        for tc in background {
+            let (sym, tone) = match tc.status {
+                ToolCallStatus::Completed => ("◎", t.info),
+                ToolCallStatus::Failed => ("×", t.danger),
+                ToolCallStatus::InProgress => (crate::ui::BUSY, t.info),
+                ToolCallStatus::Pending => ("○", t.text_muted),
+            };
+            let command = input(tc, &["command", "CommandLine"]).unwrap_or_else(|| tc.title.clone());
+            out.push(Line::from(vec![
+                Span::styled(format!("  {sym} "), Style::default().fg(tone)),
+                Span::styled(
+                    truncate_ellipsis(command.lines().next().unwrap_or_default(), width.saturating_sub(6)),
+                    Style::default().fg(t.text),
+                ),
             ]));
         }
     }
