@@ -10,19 +10,37 @@ agent works.
 ## Build, run, test
 
 ```sh
-cargo run -p meissa                       # from the acrux repo root
-cargo run -p meissa -- --backend claude --cwd <dir> [-c | -r <id>] [--theme slate]
-cargo build -p meissa && target/debug/meissa --demo populated --screenshot meissa/screenshots/x.png --size 140x44
-    [--palette | --picker model | --settings [--settings-tab agents] | --keys | --setup | --focus sidebar]
+cargo run                                 # [-- --backend claude --cwd <dir> [-c | -r <id>] [--theme slate]]
+cargo build && target/debug/meissa --demo populated --screenshot screenshots/x.png --size 140x44
+    [--palette | --picker model | --settings | --keys | --setup | --focus sidebar]
     [--links share|pair|peers|join|rc]     # the Links sheet, with demo peers
-    [--markdown meissa/assets/sample.md]   # append a reply (markdown checks)
-cargo test -p meissa                      # deliberately tiny (one frame, one size)
-cargo run --example icon -- --meissa      # (Acrux crate) re-render assets/meissa.png and meissa-<engine>.png
+    [--markdown assets/sample.md]          # append a reply (markdown checks)
+cargo test                                # deliberately tiny (one frame, one size)
+cargo clippy --all-targets                # keep clean; in Termux add --features native-activity
+cargo run --example icon                  # re-render assets/meissa.png and meissa-<engine>.png (desktop)
+bash scripts/sync-acrux.sh                # before a release: newest Acrux, then adapt the UI
+bash site/publish.sh                      # deploy site/ (only when releasing)
+```
+
+## Acrux's engine
+
+It is not copied here. `Cargo.toml` pins the public `Chlebqowy/acrux` repo to one commit, so
+day-to-day changes in Acrux can't break Meissa. Before each release `scripts/sync-acrux.sh` moves
+the pin, and the UI is made compatible then. What Meissa uses: `acrux::orbit` (engine),
+`acrux::ui` (prefs, commands, chat folds and files, the icon's sky and paint helpers),
+`acrux::keymap` and `acrux::sky`. An engine fix Meissa needs is made and pushed in Acrux, then
+pinned here; don't patch or vendor it locally.
+
+To try an uncommitted engine change from `~/acrux`, add to `Cargo.toml` (never commit it):
+
+```toml
+[patch."https://github.com/Chlebqowy/acrux"]
+acrux-ai = { path = "../acrux" }
 ```
 
 `MEISSA_IMAGES=sixel|kitty|iterm2|halfblocks` overrides the image protocol detection.
-Desktop packages are built with Acrux's tagged release workflow. The Windows shortcut and
-the Linux desktop entry start Meissa in a console, and the macOS app opens it in Terminal.
+There is no release workflow or packaging yet (not released). Acrux shipped Meissa in its own
+packages up to v4.2.0-b; `packaging/` and `release.yml` in Acrux's history show how.
 
 ## Directory map
 
@@ -43,6 +61,10 @@ src/icon.rs        the icon on the home screen via ratatui-image (thread-local p
 src/markdown.rs    CommonMark/GFM renderer (pulldown-cmark) + syntect code cards
 src/screenshot.rs  TestBackend -> PNG in the terminal font (JetBrainsMono Nerd Font), border audit
 src/clipboard.rs   system clipboard through OS tools
+src/mode.rs        Acrux's modes (composer, conversation, sidebar, inspector, settings)
+src/shortcuts.rs   key bindings on Acrux's keymap types
+examples/          the icon generator (icon.rs renders, mark.rs draws the star)
+plan/              open work
 src/workspace.rs   Workspace picker path input, disk folder suggestions, and Tab completion
 src/ui/            Deck's renderers: mod (shell, breakpoints, COLUMN, BUSY), sidebar, stream,
                    turn (skills / subagents / files modified under each turn), composer,
@@ -82,8 +104,8 @@ rising edge in `adopt()`, then cleared in the engine (`DismissOverlays`, `CloseP
 
 ## Key decisions
 
-* A workspace member linking the `acrux` crate, not a copy of the engine: Acrux's fixes reach
-  Meissa. The price is that `acrux` (with eframe) is compiled too.
+* Its own repo, linking the `acrux` crate at a pinned commit instead of copying the engine. The
+  price is that `acrux` (with eframe) is compiled too, and Acrux's fixes arrive only on a sync.
 * The engine's config is shared with Acrux (`~/.config/acrux-ai`): theme, agents, budgets.
 * Dropped from Deck: tiled panes, the raw protocol log drawer, spinners and the hue transition.
 * Tests stay light (one frame at one size): it is developed on a laptop.
@@ -94,5 +116,5 @@ rising edge in `adopt()`, then cleared in the engine (`DismissOverlays`, `CloseP
   stream starts. Windows ConPTY may not answer; then it falls back to half blocks.
 * The terminal font (JetBrainsMono Nerd Font) lacks ✦ ★ ☐ ☑ ∗ ◐ ◑ ⏵ ⏸: stick to glyphs it has
   (◎ ◆ ◇ ◈ ◦ ◌ ▎ ● ✓). Screenshots fall back to Cascadia Mono for missing glyphs.
-* Code must compile against committed Acrux: don't rely on engine changes still uncommitted
-  in the working tree (e.g. match `ToolCallKind` with a wildcard).
+* Match the engine's enums with a wildcard where a new variant needn't break the UI (e.g.
+  `ToolCallKind`).

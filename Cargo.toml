@@ -8,8 +8,9 @@ license = "MIT"
 publish = false
 
 [dependencies]
-# Acrux's engine (`acrux::orbit`): agent backends, ACP, bridge, usage, cloud sync.
-acrux = { package = "acrux-ai", path = ".." }
+# Acrux's engine (`acrux::orbit`): agent backends, ACP, bridge, usage, cloud sync. It lives only in
+# the Acrux repo; `scripts/sync-acrux.sh` moves this pin before a release.
+acrux = { package = "acrux-ai", git = "https://github.com/Chlebqowy/acrux", rev = "f9cc913b78454eb21b31e941812e12d42e2a603c" }
 ratatui = "0.30"
 crossterm = { version = "0.29", features = ["event-stream"] }
 # The Meissa icon on the home screen: sixel / kitty / iTerm2, half blocks elsewhere.
@@ -28,5 +29,20 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 futures = "0.3"
 
+[features]
+# Only for building and testing on Android itself (Termux): `cargo test --features native-activity`.
+native-activity = ["acrux/native-activity"]
+
 [lints.rust]
 unsafe_code = "forbid"
+
+[dev-dependencies]
+# Only for `cargo run --example icon`: renders Acrux's sky offscreen (versions as in Acrux).
+egui = "0.37"
+
+[target.'cfg(not(target_os = "android"))'.dev-dependencies]
+egui_kittest = { version = "0.37", features = ["eframe", "wgpu"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 16

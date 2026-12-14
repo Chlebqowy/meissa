@@ -1,22 +1,24 @@
 # Meissa
 
+> [!WARNING]
+> **Meissa is vibe-coded:** written by AI coding agents. Not every line has been read by a person.
+
 A light terminal home for coding agents: Antigravity, Claude Code, Codex, Kimi and local LLMs.
 Meissa is Acrux AI's terminal sibling: the same engine, one session, no tabs, in a ratatui TUI.
 It is named after λ Orionis, the head of Orion: a star smaller and dimmer than Acrux, inside a
 ring of dust.
 
-Install Meissa from [GitHub Releases](https://github.com/Chlebqowy/acrux/releases). The Windows
-setup and macOS installer include Acrux AI and Meissa. On Linux, download Meissa's `.deb`,
-the `.rpm` for your distribution, or the portable `.AppImage`. Installed packages make
-`meissa` available from the app menu and the terminal.
-
-To run it from source, use the Acrux repo:
+**Not released yet:** there are no downloads or packages. Run it from source (the first build
+fetches Acrux's engine from GitHub):
 
 ```sh
-cargo run -p meissa                      # in the current folder
-cargo run -p meissa -- --backend claude --cwd ~/code/app
-cargo run -p meissa -- -c                # continue the latest session
+cargo run                                # in the current folder
+cargo run -- --backend claude --cwd ~/code/app
+cargo run -- -c                          # continue the latest session
 ```
+
+Its siblings: [Acrux AI](https://chlebqowy.github.io/acrux/) on the desktop and
+[Orbit](https://chlebqowy.github.io/orbit/) on Android.
 
 Keys: F1 shows them all. Ctrl+P palette, Ctrl+G agent, Ctrl+M model, Ctrl+O mode, Ctrl+E effort,
 Ctrl+S sessions, Ctrl+D workspace, Ctrl+B / Ctrl+I sidebar and inspector, Tab moves focus,
