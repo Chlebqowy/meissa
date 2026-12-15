@@ -80,7 +80,8 @@ src/shortcuts.rs   Honours shortcut overrides (`meissa.toml` `[shortcuts]` / `pr
                    key dispatch, mode guide, and F1 Keys sheet
 src/links.rs       Links sheet state and keys (Ctrl+Y): sharing + pairing, saved peers, Claude RC
 src/theme.rs       Acrux's theme with ratatui colours (a mirror struct + wrapped helpers)
-src/icon.rs        the icon on the home screen via ratatui-image (thread-local picker + cache)
+src/icon.rs        the icon on the home screen via ratatui-image (thread-local picker + cache); on Android
+                   (where ratatui-image does not build: rustix has no shm) plain half blocks
 src/markdown.rs    CommonMark/GFM renderer (pulldown-cmark) + syntect code cards
 src/screenshot.rs  TestBackend -> PNG in the terminal font (JetBrainsMono Nerd Font), border audit
 src/clipboard.rs   system clipboard through OS tools
